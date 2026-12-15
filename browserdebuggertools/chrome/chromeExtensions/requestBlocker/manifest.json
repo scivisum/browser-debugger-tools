@@ -5,8 +5,6 @@
   "version": "1.0",
   "permissions": [
     "declarativeNetRequest",
-    "tabs",
-    "windows",
     "webRequest",
     "webRequestAuthProvider"
   ],

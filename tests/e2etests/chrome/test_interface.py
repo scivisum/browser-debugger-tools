@@ -9,7 +9,6 @@ from unittest import TestCase
 
 from requests import ConnectionError
 
-from browserdebuggertools.chrome import CHROME_EXTENSIONS
 from browserdebuggertools.exceptions import (
     DevToolsException, DevToolsTimeoutException, JavascriptDialogNotFoundError,
     ResourceNotFoundError, MessagingThreadIsDeadError
@@ -54,9 +53,6 @@ class ChromeInterfaceTest(ABC):
             "--no-first-run", "--disable-gpu",
             "--no-sandbox", "--remote-allow-origins=*"
         ]
-        cmd += [
-            f"--load-extension={extension}" for extension in CHROME_EXTENSIONS
-        ]
         cls.browser = subprocess.Popen(cmd)
 
         start = time.time()
@@ -65,7 +61,7 @@ class ChromeInterfaceTest(ABC):
             time.sleep(3)
 
             try:
-                cls.devtools_client = ChromeInterface(devtools_port, extensionFiles=["baz/requestBlocker.crx"])
+                cls.devtools_client = ChromeInterface(devtools_port)
                 break
 
             except ConnectionError:
@@ -550,71 +546,44 @@ class SwitchTabTest(ChromeInterfaceTest):
         self.devtools_client.disable_domain("Page")
 
     def test(self: Union[TestCase, ChromeInterfaceTest]):
-
-        if self.browser_version < 112:
-            self.skipTest("Chrome version too old")
-            return
-
-        # Navigate to a simple page in an initial tab
         self.devtools_client.enable_domain("Network")
         self.devtools_client.navigate(f"http://localhost:{self.testSite.port}/simple_page")
         self._assert_dom_complete()
         original_target_id = self.devtools_client._targets_manager.current_target_id
 
-        # Block any new document requests and open url in a new tab
-        self.devtools_client.block_main_frames()
-        # In Chrome 112 for some reason we can't specify useGesture and returnByValue at the same
-        # time, if we do we get an 'Object reference chain is too long' error.
-        # So don't use execute_javascript which insists on setting returnByValue.
-        self.devtools_client.execute(
-            "Runtime", "evaluate",
-            {
-                "expression": f"window.open('http://localhost:{self.testSite.port}/simple_page_2', '_blank')",
-                "userGesture": True
-            }
-        )
+        with self.devtools_client.intercept_browser_documents():
+            self.devtools_client.execute(
+                "Runtime", "evaluate",
+                {
+                    "expression": f"window.open('http://localhost:{self.testSite.port}/simple_page_2', '_blank')",
+                    "userGesture": True
+                }
+            )
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                new_targets = [
+                    target_id for target_id, target in self.devtools_client.targets.items()
+                    if target.type == "page" and target_id != original_target_id
+                ]
+                if new_targets:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("New tab was not opened")
 
-        # Initially the title of the new tab is equal to the URL, but if we wait a bit it will
-        # change to 'localhost' for a blocked request
-        time.sleep(1)
-        new_target_id, new_target = [
-            (target_id, target) for target_id, target in self.devtools_client.targets.items() if
-            target.info["url"].endswith("/simple_page_2")
-        ].pop()
-        url = new_target.info["url"]
-        self.assertEqual("localhost", new_target.info["title"])
+            request = self.devtools_client.wait_for_browser_document(new_targets[0])
+            self.devtools_client.switch_target(new_targets[0])
+            self.devtools_client.enable_domain("Network")
+            self.devtools_client.fail_browser_document(request["requestId"])
 
-        # Switch to the new tab and enable the Network domain for it
-        self.devtools_client.switch_target(new_target_id)
-        self.devtools_client.enable_domain("Network")
-        self.assertIn(
-            '"details":"Details","errorCode":"ERR_BLOCKED_BY_CLIENT"',
-            self.devtools_client.get_page_source()
-        )
-
-        # Switch back to the original tab and unblock requests, then back to the new tab
-        self.devtools_client.switch_target(original_target_id)
-        self.devtools_client.unblock_main_frames()
-        self.devtools_client.switch_target(new_target_id)
-
-        # Reload the original url in the new tab
-        self.devtools_client.navigate(url)
-
-        # Verify that we got the requestWillBeSent network event for both tabs
-        found = {
-            "simple_page": False,
-            "simple_page_2": False
-        }
-        for event in self.devtools_client.get_all_events("Network"):
-            if event.get("method") == "Network.requestWillBeSent":
-                url = event["params"]["request"]["url"]
-                if url.endswith("/simple_page"):
-                    found["simple_page"] = True
-                elif url.endswith("/simple_page_2"):
-                    found["simple_page_2"] = True
-
-        self.assertTrue(found["simple_page"])
-        self.assertTrue(found["simple_page_2"])
+        self.devtools_client.navigate(request["request"]["url"])
+        requests = [
+            event["params"]["request"]["url"]
+            for event in self.devtools_client.get_all_events("Network")
+            if event.get("method") == "Network.requestWillBeSent"
+        ]
+        self.assertIn(f"http://localhost:{self.testSite.port}/simple_page", requests)
+        self.assertIn(f"http://localhost:{self.testSite.port}/simple_page_2", requests)
 
 
 class TestSwitchTabHeaded(SwitchTabTest, TestCase):

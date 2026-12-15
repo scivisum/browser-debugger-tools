@@ -10,7 +10,9 @@ from unittest import TestCase
 from unittest.mock import patch, MagicMock, call, PropertyMock
 
 from typing import Dict
-from websocket import WebSocketBadStatusException, WebSocketConnectionClosedException
+from websocket import (
+    WebSocketBadStatusException, WebSocketConnectionClosedException, WebSocketTimeoutException
+)
 
 from browserdebuggertools.exceptions import (
     DevToolsException,
@@ -966,6 +968,81 @@ class Test_TargetsManager_execute_on_browser(TestCase):
             {"id": 2, "method": "Target.disposeBrowserContext", "params": result},
         ], [json.loads(command.args[0]) for command in browserSocket.send.call_args_list])
         browserSocket.close.assert_called_once_with()
+
+    @patch(MODULE_PATH + "websocket.create_connection")
+    @patch.object(TargetsManager, "_get_browser_version")
+    def test_buffers_document_requests_while_waiting_for_command(self, getVersion, connect):
+        manager = TargetsManager(5, 9222)
+        getVersion.return_value = {"webSocketDebuggerUrl": "ws://localhost/browser"}
+        connect.return_value.recv.side_effect = [
+            json.dumps({
+                "method": "Fetch.requestPaused",
+                "params": {"requestId": "request1", "frameId": "page1"},
+            }),
+            '{"id": 1, "result": {}}',
+        ]
+
+        manager.execute_on_browser("Fetch", "enable")
+
+        self.assertEqual("request1", manager._browser_paused_requests[0]["requestId"])
+
+
+class Test_TargetsManager_intercept_browser_documents(TestCase):
+
+    @patch.object(TargetsManager, "execute_on_browser")
+    def test_disables_interception_even_when_click_fails(self, execute):
+        manager = TargetsManager(5, 9222)
+
+        with self.assertRaisesRegex(RuntimeError, "click failed"):
+            with manager.intercept_browser_documents():
+                raise RuntimeError("click failed")
+
+        self.assertEqual([
+            call("Fetch", "enable", {
+                "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
+            }),
+            call("Fetch", "disable"),
+        ], execute.call_args_list)
+
+
+class Test_TargetsManager_wait_for_browser_document(TestCase):
+
+    def setUp(self):
+        self.manager = TargetsManager(5, 9222)
+        self.manager._browser_socket = MagicMock()
+        self.manager._browser_socket.gettimeout.return_value = 5
+
+    def test_matches_target_and_continues_unrelated_requests(self):
+        self.manager._browser_paused_requests.append({"requestId": "other", "frameId": "other-tab"})
+        self.manager._browser_socket.recv.return_value = json.dumps({
+            "method": "Fetch.requestPaused",
+            "params": {"requestId": "wanted", "frameId": "new-tab"},
+        })
+        self.manager.execute_on_browser = MagicMock()
+
+        request = self.manager.wait_for_browser_document("new-tab")
+
+        self.assertEqual("wanted", request["requestId"])
+        self.manager.execute_on_browser.assert_called_once_with(
+            "Fetch", "continueRequest", {"requestId": "other"}
+        )
+        self.manager._browser_socket.settimeout.assert_called_with(5)
+
+    def test_timeout(self):
+        self.manager._browser_socket.recv.side_effect = WebSocketTimeoutException()
+
+        with self.assertRaisesRegex(TimeoutError, "new-tab"):
+            self.manager.wait_for_browser_document("new-tab")
+
+        self.manager._browser_socket.settimeout.assert_called_with(5)
+
+    @patch.object(TargetsManager, "execute_on_browser")
+    def test_fail_browser_document(self, execute):
+        self.manager.fail_browser_document("new-request")
+
+        execute.assert_called_once_with("Fetch", "failRequest", {
+            "requestId": "new-request", "errorReason": "BlockedByClient"
+        })
 
 
 class Test_TargetsManager_enable_domain:
