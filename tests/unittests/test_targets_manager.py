@@ -10,7 +10,7 @@ from unittest import TestCase
 from unittest.mock import patch, MagicMock, call, PropertyMock
 
 from typing import Dict
-from websocket import WebSocketConnectionClosedException
+from websocket import WebSocketBadStatusException, WebSocketConnectionClosedException
 
 from browserdebuggertools.exceptions import (
     DevToolsException,
@@ -1044,9 +1044,8 @@ class Test_TargetsManager_refresh_targets:
         for id_ in expected:
             assert expected[id_] == actual[id_].info
 
-    def test(self, targets_manager):
-        patch.object(_Target, "attach", MagicMock()).start()
-
+    @patch.object(_Target, "attach")
+    def test(self, attach, targets_manager):
         self._check(actual=targets_manager.targets, expected={
             "1": {
                 "id": "1", "type": "page",
@@ -1084,6 +1083,54 @@ class Test_TargetsManager_refresh_targets:
                 }
             }
         )
+
+    @patch.object(_Target, "attach", autospec=True)
+    @patch.object(TargetsManager, "_get_targets")
+    def test_skips_target_that_disappears_during_attachment(self, getTargets, attach):
+        manager = TargetsManager(5, 9222)
+        gone = {"id": "gone", "type": "page", "webSocketDebuggerUrl": "ws://localhost/gone"}
+        active = {"id": "active", "type": "page", "webSocketDebuggerUrl": "ws://localhost/active"}
+        getTargets.side_effect = [[gone, active], [active]]
+
+        def attachTarget(target):
+            if target.id == "gone":
+                raise WebSocketBadStatusException(
+                    "Handshake status 500", 500, resp_body=b"No such target id: gone"
+                )
+
+        attach.side_effect = attachTarget
+
+        assert {"active": active} == {
+            targetID: target.info for targetID, target in manager.refresh_targets().items()
+        }
+        assert attach.call_count == 2
+
+    @patch.object(_Target, "attach")
+    @patch.object(TargetsManager, "_get_targets")
+    def test_preserves_error_if_target_is_still_listed(self, getTargets, attach):
+        manager = TargetsManager(5, 9222)
+        target = {"id": "active", "type": "page", "webSocketDebuggerUrl": "ws://localhost/active"}
+        getTargets.side_effect = [[target], [target]]
+        attach.side_effect = WebSocketBadStatusException(
+            "Handshake status 500", 500, resp_body=b"No such target id: active"
+        )
+
+        with pytest.raises(WebSocketBadStatusException):
+            manager.refresh_targets()
+
+    @patch.object(_Target, "attach")
+    @patch.object(TargetsManager, "_get_targets")
+    def test_preserves_unrelated_handshake_error(self, getTargets, attach):
+        manager = TargetsManager(5, 9222)
+        getTargets.return_value = [{"id": "active", "type": "page", "webSocketDebuggerUrl": "ws://localhost/active"}]
+        attach.side_effect = WebSocketBadStatusException(
+            "Handshake status 500", 500, resp_body=b"Extension connection failure"
+        )
+
+        with pytest.raises(WebSocketBadStatusException):
+            manager.refresh_targets()
+
+        getTargets.assert_called_once_with()
 
 
 class Test_TargetsManager_targets:

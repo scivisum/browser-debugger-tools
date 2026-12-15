@@ -703,7 +703,19 @@ class TargetsManager:
             if targetInfo["type"] == "page":
                 if targetInfo["id"] not in self._targets:
                     target = _Target(targetInfo, self._connection_timeout, domains=self._domains)
-                    target.attach()
+                    try:
+                        target.attach()
+                    except websocket.WebSocketBadStatusException as error:
+                        # A page may close between /json listing it and its WebSocket handshake.
+                        targetMissing = (
+                            error.status_code == 500
+                            and f"No such target id: {targetInfo['id']}" in str(error.resp_body)
+                            and all(info["id"] != targetInfo["id"] for info in self._get_targets())
+                        )
+                        if not targetMissing:
+                            raise
+                        expected_ids.remove(targetInfo["id"])
+                        continue
                     self._targets[targetInfo["id"]] = target
                 else:
                     self._targets[targetInfo["id"]].info = targetInfo
