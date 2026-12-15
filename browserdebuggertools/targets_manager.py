@@ -4,6 +4,7 @@ import logging
 import socket
 import time
 import collections
+import itertools
 from threading import Thread, Lock, Event, RLock
 
 from typing import Dict, Callable, Optional, List, NamedTuple
@@ -112,6 +113,7 @@ class _WSMessageProducer(Thread):
 
     def stop(self):
         self._continue = False
+        self.poll_signal.set()
 
     def run(self):
 
@@ -317,12 +319,9 @@ class _WSSessionManager:
     def close(self):
         if hasattr(self, "_message_producer") and self._message_producer:
             self._message_producer.stop()
-            timer = _Timer(5)
-            while not timer.timed_out:
-                if not self._message_producer.is_alive():
-                    return
-                time.sleep(0.1)
-            self._message_producer.close()
+            self._message_producer.join(timeout=5)
+            if self._message_producer.is_alive():
+                self._message_producer.close()
 
     def _process_message(self, message):
 
@@ -575,6 +574,8 @@ class TargetsManager:
         self._port = port
         self._connection_timeout = connection_timeout
         self.current_target_id = None
+        self._browser_socket = None
+        self._browser_command_ids = itertools.count(1)
 
     def get_opened_javascript_dialog(self):
         return (
@@ -623,6 +624,33 @@ class TargetsManager:
     def execute(self, *args, **kwargs):
         return self.current_target.wsm.execute(*args, **kwargs)
 
+    def execute_on_browser(self, domain, method, params=None):
+        """ Execute a synchronous command on the browser rather than a page. """
+        if self._browser_socket is None:
+            version = self._get_browser_version()
+            self._browser_socket = websocket.create_connection(
+                version["webSocketDebuggerUrl"], timeout=self._connection_timeout,
+                suppress_origin=True,
+            )
+
+        command = f"{domain}.{method}"
+        command_id = next(self._browser_command_ids)
+        self._browser_socket.send(json.dumps({
+            "id": command_id, "method": command, "params": params or {},
+        }))
+        while True:
+            response = json.loads(self._browser_socket.recv())
+            if response.get("id") == command_id:
+                if "error" in response:
+                    raise DevToolsException(f"{command}: {response['error']}")
+                return response["result"]
+
+    @_unwrap_json_response
+    def _get_browser_version(self):
+        return requests.get(
+            f"http://{self._host}:{self._port}/json/version", timeout=self._connection_timeout
+        )
+
     def execute_async(self, *args, **kwargs):
         return self.current_target.wsm.execute_async(*args, **kwargs)
 
@@ -644,9 +672,19 @@ class TargetsManager:
         return self._targets[self.current_target_id]
 
     def detach_all(self):
-        if self._targets:
+        try:
             for target in self._targets.values():
                 target.detach()
+        finally:
+            if self._browser_socket is not None:
+                self._browser_socket.close()
+                self._browser_socket = None
+
+    def detach_pages(self):
+        for target in self._targets.values():
+            target.detach()
+        self._targets.clear()
+        self.current_target_id = None
 
     def reset(self):
         for target in self._targets.values():

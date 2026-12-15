@@ -1,5 +1,6 @@
 import collections
 import copy
+import json
 import socket
 import unittest
 
@@ -937,6 +938,34 @@ class Test_TargetsManager_execute:
         result = targets_manager.execute("domain", "method", params={"foo": "baa"})
 
         assert targets_manager.current_target.wsm.execute.return_value == result
+
+
+class Test_TargetsManager_execute_on_browser(TestCase):
+
+    @patch(MODULE_PATH + "websocket.create_connection")
+    @patch.object(TargetsManager, "_get_browser_version")
+    def test_reuses_browser_socket_when_pages_detach(self, getVersion, connect):
+        manager = TargetsManager(5, 9222)
+        url = "ws://localhost:9222/devtools/browser/demo"
+        getVersion.return_value = {"webSocketDebuggerUrl": url}
+        browserSocket = connect.return_value
+        browserSocket.recv.side_effect = [
+            '{"id": 1, "result": {"browserContextId": "demo"}}',
+            '{"id": 2, "result": {}}',
+        ]
+
+        result = manager.execute_on_browser("Target", "createBrowserContext")
+        manager.detach_pages()
+        manager.execute_on_browser("Target", "disposeBrowserContext", result)
+        manager.detach_all()
+
+        self.assertEqual({"browserContextId": "demo"}, result)
+        connect.assert_called_once_with(url, timeout=5, suppress_origin=True)
+        self.assertEqual([
+            {"id": 1, "method": "Target.createBrowserContext", "params": {}},
+            {"id": 2, "method": "Target.disposeBrowserContext", "params": result},
+        ], [json.loads(command.args[0]) for command in browserSocket.send.call_args_list])
+        browserSocket.close.assert_called_once_with()
 
 
 class Test_TargetsManager_enable_domain:

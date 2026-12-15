@@ -129,6 +129,13 @@ class ChromeInterface:
         """
         return self._targets_manager.execute(domain, method, params=params)
 
+    def execute_on_browser(self, domain, method, params=None):
+        return self._targets_manager.execute_on_browser(domain, method, params=params)
+
+    def detach_pages(self):
+        """ Drop page connections without disconnecting the browser-level session. """
+        self._targets_manager.detach_pages()
+
     def execute_async(self, domain, method, params=None):
         """ Executes a command against the current target.
         It doesn't wait for the result.
