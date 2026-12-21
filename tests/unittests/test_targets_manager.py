@@ -176,6 +176,15 @@ class Test__WSMessageProducer__empty_send_queue(WSMessageProducerTest):
             message3,
         ], list(self.ws_message_producer._send_queue))
 
+    @patch(MODULE_PATH + "time")
+    def test_records_progress(self, time_):
+        time_.time.side_effect = [10, 11]
+        self.ws_message_producer._send_queue.extend([MagicMock(), MagicMock()])
+
+        self.ws_message_producer._empty_send_queue()
+
+        self.assertEqual(11, self.ws_message_producer._last_ws_attempt)
+
 
 class Test__WSMessageProducer__empty_websocket(WSMessageProducerTest):
 
@@ -198,13 +207,44 @@ class Test__WSMessageProducer__empty_websocket(WSMessageProducerTest):
             socket.error("[Errno 11] Resource temporarily unavailable"),
         ]
 
-        self.ws_message_producer._empty_websocket()
+        more_pending = self.ws_message_producer._empty_websocket()
 
+        self.assertFalse(more_pending)
         self.assertListEqual([
             {"1": "foo"},
             {"2": "foo"},
             {"3": "foo"},
         ], self.processed_messages)
+
+    @patch(MODULE_PATH + "_WSMessageProducer._MAX_RECV_TIME", 2)
+    @patch(MODULE_PATH + "time")
+    def test_records_progress(self, time_):
+        time_.time.side_effect = [100, 100.5, 101]
+        self.ws_message_producer.ws.recv.side_effect = [
+            self.message1, self.message2,
+            socket.error("[Errno 11] Resource temporarily unavailable"),
+        ]
+
+        self.ws_message_producer._empty_websocket()
+
+        self.assertEqual(101, self.ws_message_producer._last_ws_attempt)
+
+    @patch(MODULE_PATH + "_WSMessageProducer._MAX_RECV_TIME", 2)
+    @patch(MODULE_PATH + "time")
+    def test_yields_after_max_recv_time(self, time_):
+        time_.time.side_effect = [100, 101, 102, 103]
+        self.ws_message_producer.ws.recv.side_effect = [
+            self.message1, self.message2, self.message3, self.message4,
+        ]
+
+        more_pending = self.ws_message_producer._empty_websocket()
+
+        self.assertTrue(more_pending)
+        self.assertListEqual([
+            {"1": "foo"},
+            {"2": "foo"},
+        ], self.processed_messages)
+        self.assertEqual(102, self.ws_message_producer._last_ws_attempt)
 
     def test_other_socket_error(self):
         self.ws_message_producer.ws.recv.side_effect = [
@@ -301,6 +341,18 @@ class Test__WSMessageProducer_run(WSMessageProducerTest):
 
         self.assertLess(time.time() - start, 1)
         self.ws_message_producer.poll_signal.clear.assert_called_once_with()
+
+    def test_more_messages_pending(self):
+        self.ws_message_producer._empty_send_queue = MagicMock()
+        self.ws_message_producer._empty_websocket = MagicMock(side_effect=[True, False])
+        self.ws_message_producer.poll_signal.wait = MagicMock(
+            side_effect=lambda _timeout: self.ws_message_producer.stop()
+        )
+
+        self.ws_message_producer.run()
+
+        self.assertEqual(2, self.ws_message_producer._empty_send_queue.call_count)
+        self.ws_message_producer.poll_signal.wait.assert_called_once_with(1)
 
 
 class Test__WSMessagingThread_blocked(WSMessageProducerTest):

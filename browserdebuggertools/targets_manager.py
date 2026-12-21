@@ -43,6 +43,9 @@ class _WSMessageProducer(Thread):
     _CONN_TIMEOUT = 15
     _BLOCKED_TIMEOUT = 5
     _POLL_INTERVAL = 1  # How long to wait for new ws messages
+    # How long to keep reading from the websocket before servicing the send queue again, so a flood of
+    # events (e.g. a page retrying a blocked request in a tight loop) can't starve our commands
+    _MAX_RECV_TIME = 0.5
 
     def __init__(self, ws_url, send_queue, on_message):
         super(_WSMessageProducer, self).__init__()
@@ -103,17 +106,25 @@ class _WSMessageProducer(Thread):
                 # Add the message to the beginning of the queue again
                 self._send_queue.appendleft(message)
                 raise
+            self._last_ws_attempt = time.time()
 
     def _empty_websocket(self):
+        """ Reads messages from the websocket until there are none left or _MAX_RECV_TIME has elapsed.
+            Returns True if it stopped because of the time limit, i.e. there may be more messages to read.
+        """
+        deadline = time.time() + self._MAX_RECV_TIME
         while True:
             try:
                 message = self.ws.recv()
+                self._last_ws_attempt = time.time()
                 self._on_message(json.loads(message))
             except socket.error as e:
                 # We expect [Errno 11] when there are no more messages to read
                 if "[Errno 11] Resource temporarily unavailable" not in str(e):
                     raise
-                break
+                return False
+            if self._last_ws_attempt >= deadline:
+                return True
 
     def stop(self):
         self._continue = False
@@ -126,25 +137,19 @@ class _WSMessageProducer(Thread):
             while self._continue:
                 self._last_ws_attempt = time.time()
                 self._empty_send_queue()
-                self._empty_websocket()
+                if self._empty_websocket():
+                    continue
                 self.poll_signal.wait(self._POLL_INTERVAL)
                 if self.poll_signal.is_set():
                     self.poll_signal.clear()
 
     @property
     def blocked(self):
-        """ Returns True if:
-                the websocket hangs https://github.com/websocket-client/websocket-client/issues/437,
-                or we've been consuming messages from the websocket for too long **
+        """ Returns True if the websocket hangs https://github.com/websocket-client/websocket-client/issues/437
+            i.e. we haven't started a poll or completed a send()/recv() within _BLOCKED_TIMEOUT.
 
-            Although taking too long to receive messages from the websocket doesn't technically mean
-            we're blocked it means we can't send any messages to that websocket either,
-            some messages could allow us to reduce the load on the websocket
-            so raising an exception in this case allows us to empty the send queue and try again.
-
-            **  This could be solved by not handling sending messages in the thread,
-                assuming ws.send() doesn't hang and is atomic.
-                Then we could update self._last_ws_attempt after every successful ws send()/recv()
+            A busy websocket doesn't count as blocked: every message we send or receive counts as progress,
+            and _empty_websocket() yields to the send queue every _MAX_RECV_TIME.
         """
         return (
             self._last_ws_attempt
