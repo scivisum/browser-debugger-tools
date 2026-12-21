@@ -858,9 +858,6 @@ class TargetsManager:
         self._connection_timeout = connection_timeout
         self.current_target_id = None
         self._browser_connection: Optional[_BrowserConnection] = None
-        self._browser_socket = None
-        self._browser_command_ids = itertools.count(1)
-        self._browser_paused_requests = collections.deque()
 
     def get_opened_javascript_dialog(self):
         return (
@@ -908,6 +905,10 @@ class TargetsManager:
 
     def execute(self, *args, **kwargs):
         return self.current_target.wsm.execute(*args, **kwargs)
+
+    def execute_on_browser(self, domain, method, params=None):
+        """ Execute a synchronous command on the browser rather than a page. """
+        return self.browser_connection.execute(domain, method, params)
 
     @property
     def browser_connection(self) -> _BrowserConnection:
@@ -982,83 +983,6 @@ class TargetsManager:
         self._targets[target.id] = target
         return target
 
-    def execute_on_browser(self, domain, method, params=None):
-        """ Execute a synchronous command on the browser rather than a page. """
-        if self._browser_socket is None:
-            version = self._get_browser_version()
-            self._browser_socket = websocket.create_connection(
-                version["webSocketDebuggerUrl"], timeout=self._connection_timeout,
-                suppress_origin=True,
-            )
-
-        command = f"{domain}.{method}"
-        command_id = next(self._browser_command_ids)
-        self._browser_socket.send(json.dumps({
-            "id": command_id, "method": command, "params": params or {},
-        }))
-        while True:
-            response = json.loads(self._browser_socket.recv())
-            if response.get("method") == "Fetch.requestPaused":
-                self._browser_paused_requests.append(response["params"])
-            if response.get("id") == command_id:
-                if "error" in response:
-                    raise DevToolsException(f"{command}: {response['error']}")
-                return response["result"]
-
-    @contextlib.contextmanager
-    def intercept_browser_documents(self):
-        self._browser_paused_requests.clear()
-        self.execute_on_browser("Fetch", "enable", {
-            "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
-        })
-        try:
-            yield
-        finally:
-            self.execute_on_browser("Fetch", "disable")
-            self._browser_paused_requests.clear()
-
-    def wait_for_browser_document(self, target_id, timeout=5):
-        """Wait for a browser-level Fetch pause on the target's main document request.
-
-        Other paused documents are continued. The matching request remains paused;
-        the caller must resolve it before leaving intercept_browser_documents().
-
-        :param target_id: ID of the new tab, which matches its main frame ID.
-        :param timeout: Maximum time to wait, in seconds.
-        :return: The matching Fetch.requestPaused event parameters.
-        :raises TimeoutError: If no matching document request arrives in time.
-        """
-        if self._browser_socket is None:
-            raise DevToolsException("Browser document interception is not enabled")
-        deadline = time.monotonic() + timeout
-        previous_timeout = self._browser_socket.gettimeout()
-        try:
-            while True:
-                while self._browser_paused_requests:
-                    request = self._browser_paused_requests.popleft()
-                    if request["frameId"] == target_id:
-                        return request
-                    self.execute_on_browser(
-                        "Fetch", "continueRequest", {"requestId": request["requestId"]}
-                    )
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"Timed out waiting for a document request from target {target_id}")
-                self._browser_socket.settimeout(remaining)
-                try:
-                    response = json.loads(self._browser_socket.recv())
-                except websocket.WebSocketTimeoutException as error:
-                    raise TimeoutError(f"Timed out waiting for a document request from target {target_id}") from error
-                if response.get("method") == "Fetch.requestPaused":
-                    self._browser_paused_requests.append(response["params"])
-        finally:
-            self._browser_socket.settimeout(previous_timeout)
-
-    def fail_browser_document(self, request_id):
-        self.execute_on_browser(
-            "Fetch", "failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"}
-        )
-
     @_unwrap_json_response
     def _get_browser_version(self):
         return requests.get(
@@ -1090,9 +1014,6 @@ class TargetsManager:
             for target in self._targets.values():
                 target.detach()
         finally:
-            if self._browser_socket is not None:
-                self._browser_socket.close()
-                self._browser_socket = None
             self._close_browser_connection()
 
     def detach_pages(self):

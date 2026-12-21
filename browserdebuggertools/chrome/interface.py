@@ -146,16 +146,6 @@ class ChromeInterface:
         """
         return self._targets_manager.wait_for_new_target(timeout=timeout, configure=configure)
 
-    def intercept_browser_documents(self):
-        return self._targets_manager.intercept_browser_documents()
-
-    def wait_for_browser_document(self, target_id, timeout=5):
-        """Return the paused main-document request for a target during browser interception."""
-        return self._targets_manager.wait_for_browser_document(target_id, timeout=timeout)
-
-    def fail_browser_document(self, request_id):
-        return self._targets_manager.fail_browser_document(request_id)
-
     def detach_pages(self):
         """ Drop page connections without disconnecting the browser-level session. """
         self._targets_manager.detach_pages()

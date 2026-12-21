@@ -547,46 +547,6 @@ class SwitchTabTest(ChromeInterfaceTest):
     def tearDown(self):
         self.devtools_client.disable_domain("Page")
 
-    def test(self: Union[TestCase, ChromeInterfaceTest]):
-        self.devtools_client.enable_domain("Network")
-        self.devtools_client.navigate(f"http://localhost:{self.testSite.port}/simple_page")
-        self._assert_dom_complete()
-        original_target_id = self.devtools_client._targets_manager.current_target_id
-
-        with self.devtools_client.intercept_browser_documents():
-            self.devtools_client.execute(
-                "Runtime", "evaluate",
-                {
-                    "expression": f"window.open('http://localhost:{self.testSite.port}/simple_page_2', '_blank')",
-                    "userGesture": True
-                }
-            )
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                new_targets = [
-                    target_id for target_id, target in self.devtools_client.targets.items()
-                    if target.type == "page" and target_id != original_target_id
-                ]
-                if new_targets:
-                    break
-                time.sleep(0.1)
-            else:
-                self.fail("New tab was not opened")
-
-            request = self.devtools_client.wait_for_browser_document(new_targets[0])
-            self.devtools_client.switch_target(new_targets[0])
-            self.devtools_client.enable_domain("Network")
-            self.devtools_client.fail_browser_document(request["requestId"])
-
-        self.devtools_client.navigate(request["request"]["url"])
-        requests = [
-            event["params"]["request"]["url"]
-            for event in self.devtools_client.get_all_events("Network")
-            if event.get("method") == "Network.requestWillBeSent"
-        ]
-        self.assertIn(f"http://localhost:{self.testSite.port}/simple_page", requests)
-        self.assertIn(f"http://localhost:{self.testSite.port}/simple_page_2", requests)
-
     def test_wait_for_new_target_preserves_popup_request(self: Union[TestCase, ChromeInterfaceTest]):
         opener_url = f"http://localhost:{self.testSite.port}/simple_page"
         echo_url = f"http://localhost:{self.testSite.port}/echo_request"
