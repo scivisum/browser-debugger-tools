@@ -1868,13 +1868,14 @@ _FAIL_MESSAGE = {
 @patch(MODULE_PATH + "_WSMessageProducer")
 class Test_BrowserConnection__on_document_request_paused(TestCase):
 
+    @parameterized.expand([("Referer",), ("referer",)])
     @patch(MODULE_PATH + "logging")
-    def test_navigates_again(self, _logging, _producerClass):
+    def test_navigates_again(self, headerName, _logging, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
         session = MagicMock()
         connection._new_page_sessions["new-tab"] = session
 
-        connection._on_document_request_paused(_paused_params())
+        connection._on_document_request_paused(_paused_params(headers={headerName: "https://example.com/"}))
 
         self.assertEqual([_FAIL_MESSAGE], _sent_messages(connection))
         session.execute_async.assert_called_once_with(

@@ -712,7 +712,9 @@ class _BrowserConnection:
             {"requestId": params["requestId"], "errorReason": "Aborted"}
         )
         navigate_params = {"url": request["url"], "transitionType": "link"}
-        referrer = request["headers"].get("Referer")
+        referrer = next(
+            (value for name, value in request["headers"].items() if name.lower() == "referer"), None
+        )
         if referrer:
             # The browser already applied the referrer policy to the header, so it's sent as it is
             navigate_params.update(referrer=referrer, referrerPolicy="unsafeUrl")
