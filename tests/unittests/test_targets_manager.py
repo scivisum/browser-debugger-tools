@@ -6,6 +6,7 @@ import unittest
 
 import pytest
 import time
+from parameterized import parameterized
 from unittest import TestCase
 from unittest.mock import patch, MagicMock, call, PropertyMock
 
@@ -1583,6 +1584,14 @@ class Test__DOMManager_describe_node(DOMManagerTest):
         )
 
 
+def _attached_params(target_id="new-tab", session_id="session1", waiting=True, target_type="page"):
+    return {
+        "sessionId": session_id,
+        "waitingForDebugger": waiting,
+        "targetInfo": {"targetId": target_id, "type": target_type, "url": "about:blank", "openerId": "opener"},
+    }
+
+
 def _sent_messages(connection):
     return [json.loads(message) for message in connection._send_queue]
 
@@ -1672,12 +1681,19 @@ class Test_BrowserConnection_attach_to_target(TestCase):
 
     def test(self, _producerClass):
         connection = _BrowserConnection("ws://localhost/browser", 5)
+        attachingTargetIds = []
 
-        with patch.object(connection, "execute", return_value={"sessionId": "session1"}) as executeMock:
+        def execute(*_args):
+            attachingTargetIds.extend(connection._attaching_target_ids)
+            return {"sessionId": "session1"}
+
+        with patch.object(connection, "execute", side_effect=execute) as executeMock:
             sessionId = connection.attach_to_target("new-tab")
 
         self.assertEqual("session1", sessionId)
         executeMock.assert_called_once_with("Target", "attachToTarget", {"targetId": "new-tab", "flatten": True})
+        self.assertEqual(["new-tab"], attachingTargetIds)
+        self.assertEqual(set(), connection._attaching_target_ids)
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
@@ -1710,6 +1726,157 @@ class Test_BrowserConnection__process_message(TestCase):
 
         self.assertEqual({}, connection._results)
 
+    @patch.object(_BrowserConnection, "_on_attached_to_target")
+    def test_attached_to_target(self, onAttachedToTarget, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        params = _attached_params()
+
+        connection._process_message({"method": "Target.attachedToTarget", "params": params})
+
+        onAttachedToTarget.assert_called_once_with(params)
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection__on_attached_to_target(TestCase):
+
+    def test_paused(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._capturing = True
+        params = _attached_params()
+
+        connection._on_attached_to_target(params)
+
+        self.assertEqual([params], list(connection._paused_targets))
+        self.assertEqual([], _sent_messages(connection))
+
+    @parameterized.expand([
+        ("not_capturing", False, _attached_params()),
+        ("not_a_page", True, _attached_params(target_type="iframe")),
+    ])
+    def test_released(self, _producerClass, _name, capturing, params):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._capturing = capturing
+
+        connection._on_attached_to_target(params)
+
+        self.assertEqual([], list(connection._paused_targets))
+        self.assertEqual([
+            {"id": 1, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
+            {"id": 2, "method": "Target.detachFromTarget", "params": {"sessionId": "session1"}},
+        ], _sent_messages(connection))
+
+    def test_released_when_not_waiting(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._capturing = True
+
+        connection._on_attached_to_target(_attached_params(waiting=False))
+
+        self.assertEqual([], list(connection._paused_targets))
+        self.assertEqual(
+            [{"id": 1, "method": "Target.detachFromTarget", "params": {"sessionId": "session1"}}],
+            _sent_messages(connection),
+        )
+
+    def test_ignores_registered_session(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._capturing = True
+        connection.register("session1", MagicMock())
+
+        connection._on_attached_to_target(_attached_params())
+
+        self.assertEqual([], list(connection._paused_targets))
+        self.assertEqual([], _sent_messages(connection))
+
+    def test_ignores_target_being_attached(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._capturing = True
+        connection._attaching_target_ids.add("new-tab")
+
+        connection._on_attached_to_target(_attached_params())
+
+        self.assertEqual([], list(connection._paused_targets))
+        self.assertEqual([], _sent_messages(connection))
+
+
+@patch.object(_BrowserConnection, "execute")
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection_start_capturing(TestCase):
+
+    def test(self, _producerClass, execute):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._paused_targets.append(_attached_params(session_id="stale"))
+
+        connection.start_capturing()
+
+        self.assertTrue(connection._capturing)
+        self.assertEqual([], list(connection._paused_targets))
+        self.assertEqual(
+            ["Runtime.runIfWaitingForDebugger", "Target.detachFromTarget"],
+            [message["method"] for message in _sent_messages(connection)],
+        )
+        execute.assert_called_once_with(
+            "Target", "setAutoAttach", {"autoAttach": True, "flatten": True, "waitForDebuggerOnStart": True}
+        )
+
+
+@patch.object(_BrowserConnection, "execute")
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection_stop_capturing(TestCase):
+
+    def test(self, _producerClass, execute):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._capturing = True
+        connection._paused_targets.append(_attached_params())
+
+        connection.stop_capturing()
+
+        self.assertFalse(connection._capturing)
+        self.assertEqual([], list(connection._paused_targets))
+        execute.assert_called_once_with(
+            "Target", "setAutoAttach", {"autoAttach": True, "flatten": True, "waitForDebuggerOnStart": False}
+        )
+        self.assertEqual(
+            ["Runtime.runIfWaitingForDebugger", "Target.detachFromTarget"],
+            [message["method"] for message in _sent_messages(connection)],
+        )
+
+    def test_releases_paused_targets_when_command_fails(self, _producerClass, execute):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._capturing = True
+        connection._paused_targets.append(_attached_params())
+        execute.side_effect = DevToolsTimeoutException()
+
+        with self.assertRaises(DevToolsTimeoutException):
+            connection.stop_capturing()
+
+        self.assertFalse(connection._capturing)
+        self.assertEqual([], list(connection._paused_targets))
+        self.assertEqual(2, len(_sent_messages(connection)))
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection_wait_for_paused_target(TestCase):
+
+    def test(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        params = _attached_params()
+        connection._paused_targets.append(params)
+
+        result = connection.wait_for_paused_target(5)
+
+        self.assertEqual(params, result)
+        self.assertEqual([], list(connection._paused_targets))
+
+    @patch(MODULE_PATH + "_Timer")
+    def test_timeout(self, timer, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        timer.return_value.timed_out = True
+
+        with self.assertRaisesRegex(TimeoutError, "Timed out waiting for a new target"):
+            connection.wait_for_paused_target(5)
+
+        timer.assert_called_once_with(5)
+
 
 @patch(MODULE_PATH + "_WSMessageProducer")
 class Test_BrowserConnection_reconnect(TestCase):
@@ -1718,12 +1885,27 @@ class Test_BrowserConnection_reconnect(TestCase):
         oldProducer, newProducer = MagicMock(), MagicMock()
         producerClass.side_effect = [oldProducer, newProducer]
         connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._capturing = True
 
         connection.reconnect(oldProducer)
 
         oldProducer.close.assert_called_once_with()
         newProducer.start.assert_called_once_with()
         self.assertEqual(newProducer, connection.producer)
+        self.assertEqual([{
+            "id": 1, "method": "Target.setAutoAttach",
+            "params": {"autoAttach": True, "flatten": True, "waitForDebuggerOnStart": True},
+        }], _sent_messages(connection))
+
+    def test_not_capturing(self, producerClass):
+        oldProducer, newProducer = MagicMock(), MagicMock()
+        producerClass.side_effect = [oldProducer, newProducer]
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        connection.reconnect(oldProducer)
+
+        self.assertEqual(newProducer, connection.producer)
+        self.assertEqual([], _sent_messages(connection))
 
     def test_already_replaced(self, producerClass):
         connection = _BrowserConnection("ws://localhost/browser", 5)
@@ -1865,3 +2047,97 @@ class Test_FlatSessionManager__check_message_producer(TestCase):
         self.assertEqual(newProducer, connection.producer)
         self.assertEqual(newProducer, session._message_producer)
         self.assertEqual("session2", session.session_id)
+
+
+@patch.object(TargetsManager, "_get_browser_version", return_value={"webSocketDebuggerUrl": "ws://localhost/browser"})
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_TargetsManager_auto_attach_new_targets(TestCase):
+
+    @patch.object(_BrowserConnection, "stop_capturing")
+    @patch.object(_BrowserConnection, "start_capturing")
+    def test(self, startCapturing, stopCapturing, _producerClass, _getVersion):
+        manager = TargetsManager(5, 9222)
+
+        with self.assertRaisesRegex(RuntimeError, "click failed"):
+            with manager.auto_attach_new_targets():
+                startCapturing.assert_called_once_with()
+                stopCapturing.assert_not_called()
+                raise RuntimeError("click failed")
+
+        stopCapturing.assert_called_once_with()
+
+    def test_reuses_connection(self, producerClass, _getVersion):
+        manager = TargetsManager(5, 9222)
+
+        connection = manager.browser_connection
+
+        self.assertIs(connection, manager.browser_connection)
+        self.assertEqual(1, producerClass.call_count)
+
+
+@patch.object(TargetsManager, "_get_browser_version", return_value={"webSocketDebuggerUrl": "ws://localhost/browser"})
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_TargetsManager_wait_for_new_target(TestCase):
+
+    def test(self, _producerClass, _getVersion):
+        manager = TargetsManager(5, 9222, domains={"Network": {}})
+        connection = manager.browser_connection
+        connection._paused_targets.append(_attached_params())
+
+        target = manager.wait_for_new_target(
+            configure=lambda newTarget: newTarget.wsm.execute_async(
+                "Network", "setExtraHTTPHeaders", {"headers": {"X-Test": "configured"}}
+            )
+        )
+
+        self.assertIsInstance(target, _FlatTarget)
+        self.assertEqual("new-tab", target.id)
+        self.assertEqual("opener", target.info["openerId"])
+        self.assertIs(target, manager._targets["new-tab"])
+        self.assertEqual([
+            {"id": 1, "method": "Network.enable", "params": {}, "sessionId": "session1"},
+            {
+                "id": 2, "method": "Network.setExtraHTTPHeaders",
+                "params": {"headers": {"X-Test": "configured"}}, "sessionId": "session1",
+            },
+            {"id": 3, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
+        ], _sent_messages(connection))
+
+    @patch.object(_BrowserConnection, "wait_for_paused_target", side_effect=TimeoutError("No new target"))
+    def test_timeout(self, _waitForPausedTarget, _producerClass, _getVersion):
+        manager = TargetsManager(5, 9222)
+
+        with self.assertRaisesRegex(TimeoutError, "No new target"):
+            manager.wait_for_new_target(timeout=1)
+
+        self.assertEqual({}, manager._targets)
+
+    def test_configure_fails(self, _producerClass, _getVersion):
+        manager = TargetsManager(5, 9222)
+        connection = manager.browser_connection
+        connection._paused_targets.append(_attached_params())
+        configure = MagicMock(side_effect=MockException("configure failed"))
+
+        with self.assertRaisesRegex(MockException, "configure failed"):
+            manager.wait_for_new_target(configure=configure)
+
+        self.assertEqual({}, manager._targets)
+        self.assertEqual({}, connection._sessions)
+        self.assertEqual([
+            {"id": 1, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
+            {"id": 2, "method": "Target.detachFromTarget", "params": {"sessionId": "session1"}},
+        ], _sent_messages(connection))
+
+
+class Test_TargetsManager_detach_all_browser_connection(TestCase):
+
+    @patch.object(TargetsManager, "_get_browser_version", return_value={"webSocketDebuggerUrl": "ws://localhost/browser"})
+    @patch(MODULE_PATH + "_WSMessageProducer")
+    def test(self, producerClass, _getVersion):
+        manager = TargetsManager(5, 9222)
+        self.assertIsNotNone(manager.browser_connection)
+
+        manager.detach_all()
+
+        producerClass.return_value.stop.assert_called_once_with()
+        self.assertIsNone(manager._browser_connection)

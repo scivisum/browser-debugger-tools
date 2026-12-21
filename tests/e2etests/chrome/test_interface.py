@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import subprocess
 import shutil
 import time
@@ -37,7 +39,7 @@ class ChromeInterfaceTest(ABC):
 
         completed = subprocess.run([BROWSER_PATH, "--version"], check=True,
                                    capture_output=True, text=True)
-        cls.browser_version = int(completed.stdout.split(" ")[2].split(".")[0])
+        cls.browser_version = int(re.search(r"(\d+)\.\d+\.\d+", completed.stdout).group(1))
 
         cls.testSite = LocalTestSite()
         cls.testSite.start()
@@ -584,6 +586,53 @@ class SwitchTabTest(ChromeInterfaceTest):
         ]
         self.assertIn(f"http://localhost:{self.testSite.port}/simple_page", requests)
         self.assertIn(f"http://localhost:{self.testSite.port}/simple_page_2", requests)
+
+    def test_wait_for_new_target_preserves_popup_request(self: Union[TestCase, ChromeInterfaceTest]):
+        opener_url = f"http://localhost:{self.testSite.port}/simple_page"
+        echo_url = f"http://localhost:{self.testSite.port}/echo_request"
+        self.devtools_client.enable_domain("Network")
+        self.devtools_client.navigate(opener_url)
+        self._assert_dom_complete()
+
+        def configure(target):
+            target.wsm.execute_async("Network", "setExtraHTTPHeaders", {"headers": {"X-Test": "configured"}})
+
+        with self.devtools_client.auto_attach_new_targets():
+            self.devtools_client.execute(
+                "Runtime", "evaluate",
+                {
+                    "expression": """
+                        const form = document.createElement("form");
+                        form.action = "/echo_request";
+                        form.target = "_blank";
+                        form.method = "POST";
+                        const input = document.createElement("input");
+                        input.name = "value";
+                        input.value = "original body";
+                        form.append(input);
+                        document.body.append(form);
+                        form.submit();
+                    """,
+                    "userGesture": True
+                }
+            )
+            new_target = self.devtools_client.wait_for_new_target(configure=configure)
+        self.devtools_client.switch_target(new_target.id)
+        self._assert_dom_complete()
+        response = self.devtools_client.execute_javascript("document.body.innerText")
+        echo_requests = [
+            event["params"]["request"]
+            for event in self.devtools_client.get_events("Network")
+            if event["method"] == "Network.requestWillBeSent" and event["params"]["request"]["url"] == echo_url
+        ]
+
+        self.assertEqual(
+            {"method": "POST", "value": "original body", "referer": opener_url, "header": "configured"},
+            json.loads(response),
+        )
+        self.assertEqual(1, len(echo_requests))
+        self.assertEqual("value=original+body", echo_requests[0]["postData"])
+        self.assertEqual(opener_url, echo_requests[0]["headers"]["Referer"])
 
 
 class TestSwitchTabHeaded(SwitchTabTest, TestCase):

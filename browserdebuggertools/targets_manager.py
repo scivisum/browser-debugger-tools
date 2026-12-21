@@ -491,7 +491,16 @@ class _WSSessionManager:
 
 
 class _BrowserConnection:
-    """ A browser level websocket that multiplexes flat sessions for attached targets. """
+    """ A browser level websocket that multiplexes flat sessions for auto attached targets.
+
+        New page targets can be paused before they send any requests, so they can be configured
+        (e.g. blocked urls, auth, headers) and observed from their very first request.
+    """
+
+    _AUTO_ATTACH_PARAMS = {
+        "autoAttach": True,
+        "flatten": True
+    }
 
     def __init__(self, ws_url, timeout):
         self.ws_url = ws_url
@@ -502,6 +511,9 @@ class _BrowserConnection:
         self._awaited_result_ids = set()
         self._command_ids = itertools.count(1)
         self._lock = RLock()
+        self._capturing = False
+        self._attaching_target_ids = set()
+        self._paused_targets = collections.deque()
         self.producer: Optional[_WSMessageProducer] = None
         self._connect()
 
@@ -520,6 +532,11 @@ class _BrowserConnection:
             if self.producer is old_producer:
                 old_producer.close()
                 self._connect()
+                if self._capturing:
+                    self.send_async(
+                        "Target", "setAutoAttach",
+                        {**self._AUTO_ATTACH_PARAMS, "waitForDebuggerOnStart": True}
+                    )
 
     def check(self):
         producer = self.producer
@@ -587,10 +604,70 @@ class _BrowserConnection:
             self._awaited_result_ids.discard(command_id)
 
     def attach_to_target(self, target_id) -> str:
-        return self.execute(
-            "Target", "attachToTarget",
-            {"targetId": target_id, "flatten": True}
-        )["sessionId"]
+        with self._lock:
+            self._attaching_target_ids.add(target_id)
+        try:
+            return self.execute(
+                "Target", "attachToTarget",
+                {"targetId": target_id, "flatten": True}
+            )["sessionId"]
+        finally:
+            with self._lock:
+                self._attaching_target_ids.discard(target_id)
+
+    def start_capturing(self):
+        """ Pauses new page targets until they are taken with wait_for_paused_target() """
+        with self._lock:
+            self._capturing = True
+        self._release_paused_targets()
+        self.execute(
+            "Target", "setAutoAttach",
+            {**self._AUTO_ATTACH_PARAMS, "waitForDebuggerOnStart": True}
+        )
+
+    def stop_capturing(self):
+        """ Stops pausing new targets and resumes any that were not taken.
+
+            Auto attach is left enabled because disabling it would detach every auto attached session,
+            new targets are instead detached as soon as they're attached.
+        """
+        with self._lock:
+            self._capturing = False
+        try:
+            self.execute(
+                "Target", "setAutoAttach",
+                {**self._AUTO_ATTACH_PARAMS, "waitForDebuggerOnStart": False}
+            )
+        finally:
+            self._release_paused_targets()
+
+    def wait_for_paused_target(self, timeout) -> dict:
+        """ :return: The params of the Target.attachedToTarget event for the paused target """
+        timer = _Timer(timeout)
+        while True:
+            if self._paused_targets:
+                return self._paused_targets.popleft()
+            if timer.timed_out:
+                raise TimeoutError("Timed out waiting for a new target")
+            self.check()
+            self.producer.poll_signal.set()
+            time.sleep(0.01)
+
+    def _release_paused_targets(self):
+        while self._paused_targets:
+            self._release(self._paused_targets.popleft())
+
+    def _release(self, attached_params):
+        session_id = attached_params["sessionId"]
+        if attached_params["waitingForDebugger"]:
+            self.send_async(
+                "Runtime", "runIfWaitingForDebugger",
+                session_id=session_id
+            )
+        self.send_async(
+            "Target", "detachFromTarget",
+            {"sessionId": session_id}
+        )
 
     def _process_message(self, message):
         session_id = message.get("sessionId")
@@ -603,6 +680,21 @@ class _BrowserConnection:
                 self._results[message["id"]] = message
             elif "error" in message:
                 logging.debug(f"Browser command failed: {message}")
+        elif message.get("method") == "Target.attachedToTarget":
+            self._on_attached_to_target(message["params"])
+
+    def _on_attached_to_target(self, params):
+        target_info = params["targetInfo"]
+        with self._lock:
+            if (
+                params["sessionId"] in self._sessions
+                or target_info["targetId"] in self._attaching_target_ids
+            ):
+                return
+            if params["waitingForDebugger"] and self._capturing and target_info["type"] == "page":
+                self._paused_targets.append(params)
+                return
+        self._release(params)
 
 
 class _FlatSessionManager(_WSSessionManager):
@@ -765,6 +857,7 @@ class TargetsManager:
         self._port = port
         self._connection_timeout = connection_timeout
         self.current_target_id = None
+        self._browser_connection: Optional[_BrowserConnection] = None
         self._browser_socket = None
         self._browser_command_ids = itertools.count(1)
         self._browser_paused_requests = collections.deque()
@@ -815,6 +908,79 @@ class TargetsManager:
 
     def execute(self, *args, **kwargs):
         return self.current_target.wsm.execute(*args, **kwargs)
+
+    @property
+    def browser_connection(self) -> _BrowserConnection:
+        """ The browser level connection, created on first access. """
+        if self._browser_connection is None:
+            version = self._get_browser_version()
+            self._browser_connection = _BrowserConnection(
+                version["webSocketDebuggerUrl"], self._connection_timeout
+            )
+        return self._browser_connection
+
+    def _close_browser_connection(self):
+        if self._browser_connection is not None:
+            self._browser_connection.close()
+            self._browser_connection = None
+
+    @contextlib.contextmanager
+    def auto_attach_new_targets(self):
+        """ Pauses page targets created within this context before they send any requests,
+            so they can be taken and configured with wait_for_new_target().
+            Paused targets that are not taken are resumed on exit.
+        """
+        self.browser_connection.start_capturing()
+        try:
+            yield
+        finally:
+            self.browser_connection.stop_capturing()
+
+    def wait_for_new_target(self, timeout=5, configure: Optional[Callable[[_Target], None]] = None) -> _Target:
+        """ Waits for a page target to be created within auto_attach_new_targets(), attaches to it,
+            and resumes it once configured.
+
+        :param timeout: Maximum time to wait for a new target, in seconds.
+        :param configure: Called with the attached target before it is resumed. The target won't respond
+            to page level commands until it's resumed, so configure must not wait for their results,
+            use target.wsm.execute_async() instead.
+        :return: The attached target, which is now one of the managed targets.
+        :raises TimeoutError: If no new target is created in time.
+        """
+        attached = self.browser_connection.wait_for_paused_target(timeout)
+        target_info = attached["targetInfo"]
+        target = _FlatTarget(
+            {
+                "id": target_info["targetId"],
+                "type": target_info["type"],
+                "url": target_info["url"],
+                "openerId": target_info.get("openerId"),
+            },
+            self._connection_timeout,
+            self.browser_connection,
+            attached["sessionId"],
+            domains=self._domains,
+        )
+        try:
+            target.attach()
+            if configure:
+                configure(target)
+        except BaseException:
+            self.browser_connection.send_async(
+                "Runtime", "runIfWaitingForDebugger",
+                session_id=attached["sessionId"]
+            )
+            if target.wsm:
+                target.detach()
+            else:
+                self.browser_connection.send_async(
+                    "Target", "detachFromTarget",
+                    {"sessionId": attached["sessionId"]}
+                )
+            raise
+        target.wsm.execute_async("Runtime", "runIfWaitingForDebugger")
+        self._targets[target.id] = target
+        return target
 
     def execute_on_browser(self, domain, method, params=None):
         """ Execute a synchronous command on the browser rather than a page. """
@@ -927,6 +1093,7 @@ class TargetsManager:
             if self._browser_socket is not None:
                 self._browser_socket.close()
                 self._browser_socket = None
+            self._close_browser_connection()
 
     def detach_pages(self):
         for target in self._targets.values():

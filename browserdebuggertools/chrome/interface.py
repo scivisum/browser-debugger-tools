@@ -129,6 +129,23 @@ class ChromeInterface:
     def execute_on_browser(self, domain, method, params=None):
         return self._targets_manager.execute_on_browser(domain, method, params=params)
 
+    def auto_attach_new_targets(self):
+        """ A context manager in which new page targets are paused before sending any requests,
+            so they can be configured with wait_for_new_target() from their very first request.
+        """
+        return self._targets_manager.auto_attach_new_targets()
+
+    def wait_for_new_target(self, timeout=5, configure=None):
+        """ Attaches to a page target created within auto_attach_new_targets() and resumes it.
+
+        :param timeout: Maximum time to wait for a new target, in seconds.
+        :param configure: Called with the paused target before it is resumed.
+            It must only send commands asynchronously, via target.wsm.execute_async().
+        :return: The new target, it is not switched to.
+        :raises TimeoutError: If no new target is created in time.
+        """
+        return self._targets_manager.wait_for_new_target(timeout=timeout, configure=configure)
+
     def intercept_browser_documents(self):
         return self._targets_manager.intercept_browser_documents()
 

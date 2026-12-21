@@ -86,6 +86,16 @@ class TestSite(object):
         return env.get_template('simple_page_2.html').render()
 
     @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def echo_request(self, value=None):
+        return {
+            "method": cherrypy.request.method,
+            "value": value,
+            "referer": cherrypy.request.headers.get("Referer"),
+            "header": cherrypy.request.headers.get("X-Test"),
+        }
+
+    @cherrypy.expose
     def iframes(self):
         return env.get_template('iframes.html').render()
 
