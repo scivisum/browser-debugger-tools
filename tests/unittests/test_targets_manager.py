@@ -886,16 +886,19 @@ class Test_Target(unittest.TestCase):
 
 class Test_ServiceWorkerTarget_attach(TestCase):
 
-    @patch(MODULE_PATH + "_WSSessionManager")
-    def test(self, _WSSessionManager):
-        target = ServiceWorkerTarget(
-            {"id": "6", "type": "service_worker", "webSocketDebuggerUrl": "ws://localhost/worker"}, 10
-        )
+    @patch(MODULE_PATH + "_FlatSessionManager")
+    def test(self, _FlatSessionManager):
+        connection = MagicMock()
+        connection.attach_to_target.return_value = "session1"
+        target = ServiceWorkerTarget({"id": "6", "type": "service_worker"}, 10, connection)
 
         target.attach()
 
-        _WSSessionManager.assert_called_once_with("ws://localhost/worker", 10)
-        self.assertEqual(_WSSessionManager.return_value, target.wsm)
+        connection.attach_to_target.assert_called_once_with("6")
+        _FlatSessionManager.assert_called_once_with(
+            connection, "6", "session1", 10, domains={}, wait_for_domains=True
+        )
+        self.assertEqual(_FlatSessionManager.return_value, target.wsm)
 
 
 class Test_TargetsManager_get_opened_javascript_dialog:
@@ -1214,37 +1217,6 @@ class Test_TargetsManager__get_targets(unittest.TestCase):
         ], targets)
 
 
-@patch(MODULE_PATH + "requests")
-class Test_TargetsManager__get_json_targets(unittest.TestCase):
-
-    def setUp(self):
-        self._targetsManager = TargetsManager(10, 9222)
-
-    def test_ok(self, requests):
-        expected = [
-            {
-                "type": "extension",
-                "webSocketDebuggerUrl": "chrome://foo"
-            },
-            {
-                "type": "page",
-                "webSocketDebuggerUrl": "ws://localhost:1234/devtools/page/test"
-            }
-        ]
-        requests.get.return_value.ok = True
-        requests.get.return_value.json.return_value = expected
-
-        self.assertEqual(
-            expected, self._targetsManager._get_json_targets()
-        )
-
-    def test_not_ok_response(self, requests):
-        requests.get.return_value.ok = False
-
-        with self.assertRaises(DevToolsException):
-            self._targetsManager._get_json_targets()
-
-
 @patch.object(TargetsManager, "refresh_targets")
 @patch.object(TargetsManager, "browser_connection", new_callable=PropertyMock)
 class Test_TargetsManager_create_tab(unittest.TestCase):
@@ -1268,8 +1240,9 @@ class Test_TargetsManager_get_service_worker(unittest.TestCase):
 
     def setUp(self):
         self._targets_manager = TargetsManager(10, 9222)
-        self._targets_manager._get_json_targets = MagicMock()
-        self._targets_manager._get_json_targets.return_value = [
+        self._targets_manager._browser_connection = MagicMock()
+        self._targets_manager._get_targets = MagicMock()
+        self._targets_manager._get_targets.return_value = [
             {
                 "description": "",
                 "devtoolsFrontendUrl":

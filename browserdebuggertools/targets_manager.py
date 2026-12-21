@@ -242,14 +242,10 @@ class _Target:
 
 
 class ServiceWorkerTarget(_Target):
-    """ A service worker target, attached through its own websocket. """
+    """ A service worker target. No domains are enabled for it, as it doesn't support most page domains. """
 
-    def __init__(self, info: dict, timeout):
-        super().__init__(info, timeout, None)
-
-    def attach(self):
-        self.wsm = _WSSessionManager(self.info["webSocketDebuggerUrl"], self._timeout)
-        self.dom_manager = _DOMManager(self.wsm)
+    def __init__(self, info: dict, timeout, connection: "_BrowserConnection"):
+        super().__init__(info, timeout, connection)
 
 
 class EventHandlers(NamedTuple):
@@ -1142,13 +1138,6 @@ class TargetsManager:
         target_infos = self.browser_connection.execute("Target", "getTargets")["targetInfos"]
         return [dict(info, id=info["targetId"]) for info in target_infos]
 
-    @_unwrap_json_response
-    def _get_json_targets(self):
-        # noinspection HttpUrlsUsage
-        return requests.get(
-            f"http://{self._host}:{self._port}/json", timeout=self._connection_timeout
-        )
-
     def create_tab(self):
         target_id = self.browser_connection.execute("Target", "createTarget", {"url": "about:blank"})["targetId"]
         self.refresh_targets()
@@ -1157,7 +1146,7 @@ class TargetsManager:
     def get_service_worker(self, service_script_name):
 
         def find_target_info():
-            for target in self._get_json_targets():
+            for target in self._get_targets():
                 if (
                     target["type"] == "service_worker"
                     and target["url"].endswith(service_script_name)
@@ -1166,6 +1155,6 @@ class TargetsManager:
 
         targetInfo = find_target_info()
         if targetInfo:
-            return ServiceWorkerTarget(targetInfo, self._connection_timeout)
+            return ServiceWorkerTarget(targetInfo, self._connection_timeout, self.browser_connection)
         else:
             raise TargetNotFoundError(service_script_name)
