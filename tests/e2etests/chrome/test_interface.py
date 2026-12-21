@@ -53,7 +53,7 @@ class ChromeInterfaceTest(ABC):
             "--headless=new" if cls.headless else "",
             "--user-data-dir=%s" % cls.browser_cache_dir,
             "--no-first-run", "--disable-gpu",
-            "--no-sandbox", "--remote-allow-origins=*"
+            "--no-sandbox"
         ]
         cls.browser = subprocess.Popen(cmd)
 
