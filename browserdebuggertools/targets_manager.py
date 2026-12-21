@@ -504,6 +504,11 @@ class _BrowserConnection:
         New page targets are auto attached and paused before they send any requests, so they can be
         configured (e.g. blocked urls, auth, headers) and observed from their very first request.
 
+        Except tabs the browser opens itself, e.g. a link opened with ctrl+click, start loading their document
+        before they're paused. Every document request is paused at the browser level to catch these, and the
+        first one from a new page that wasn't seen by its own Network domain is failed and sent again by the
+        configured page.
+
     :param on_new_page: Called on the messaging thread with the Target.attachedToTarget params of each new,
         paused page target. The target is resumed once it returns, or detached if it raises. The target won't
         respond to page level commands until it's resumed, so it must not wait for their results.
@@ -517,6 +522,10 @@ class _BrowserConnection:
         "filter": [{"type": "page"}]
     }
 
+    _DOCUMENT_FETCH_PARAMS = {
+        "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
+    }
+
     def __init__(self, ws_url, timeout, on_new_page: Optional[Callable[[dict], None]] = None):
         self.ws_url = ws_url
         self.timeout = timeout
@@ -528,11 +537,15 @@ class _BrowserConnection:
         self._command_ids = itertools.count(1)
         self._lock = RLock()
         self._attaching_target_ids = set()
+        # New page targets, and their sessions, that haven't sent their first document request yet
+        self._new_page_sessions: Dict[str, "_SessionManager"] = {}
         self.producer = _WSMessageProducer(
             self.ws_url, self._send_queue, self._process_message
         )
         self.producer.start()
         self.send_async("Target", "setAutoAttach", self._AUTO_ATTACH_PARAMS)
+        if self._on_new_page:
+            self.send_async("Fetch", "enable", self._DOCUMENT_FETCH_PARAMS)
 
     def __del__(self):
         self.close()
@@ -642,6 +655,8 @@ class _BrowserConnection:
             self._on_attached_to_target(message["params"])
         elif message.get("method") == "Target.detachedFromTarget":
             self._on_detached_from_target(message["params"])
+        elif message.get("method") == "Fetch.requestPaused":
+            self._on_document_request_paused(message["params"])
 
     def _on_attached_to_target(self, params):
         target_info = params["targetInfo"]
@@ -665,6 +680,8 @@ class _BrowserConnection:
             return
         with self._lock:
             session = self._sessions.get(params["sessionId"])
+            if session and session.is_domain_enabled("Network"):
+                self._new_page_sessions[target_info["targetId"]] = session
         if session:
             # The session numbers its own commands, sending it with the connection's id could collide with them
             session.execute_async("Runtime", "runIfWaitingForDebugger")
@@ -674,10 +691,39 @@ class _BrowserConnection:
                 session_id=params["sessionId"]
             )
 
+    def _on_document_request_paused(self, params):
+        """ Lets a document request continue, unless it's a new page's navigation that started before the page
+            was configured, which is failed and navigated to again by the page.
+
+            The page's Network domain didn't see the request if it doesn't have a networkId (frames of targets
+            without the Network domain enabled don't have one either, so only new pages with it are considered),
+            so it won't be in the HAR, and it bypassed the page's request blocking, auth, user agent and headers.
+            Only GET requests are sent again, as their body would be lost.
+        """
+        request = params["request"]
+        with self._lock:
+            session = self._new_page_sessions.pop(params.get("frameId"), None)
+        if not session or params.get("networkId") or request["method"] != "GET":
+            self.send_async("Fetch", "continueRequest", {"requestId": params["requestId"]})
+            return
+        logging.info(f"Navigating target {session.target_id} again, it started loading before being configured")
+        self.send_async(
+            "Fetch", "failRequest",
+            {"requestId": params["requestId"], "errorReason": "Aborted"}
+        )
+        navigate_params = {"url": request["url"], "transitionType": "link"}
+        referrer = request["headers"].get("Referer")
+        if referrer:
+            # The browser already applied the referrer policy to the header, so it's sent as it is
+            navigate_params.update(referrer=referrer, referrerPolicy="unsafeUrl")
+        session.execute_async("Page", "navigate", navigate_params)
+
     def _on_detached_from_target(self, params):
         session_id = params["sessionId"]
         with self._lock:
             session = self._sessions.pop(session_id, None)
+            if session:
+                self._new_page_sessions.pop(session.target_id, None)
         if session:
             session.on_detached(f"Target {session.target_id} was detached")
 

@@ -1525,6 +1525,9 @@ def _new_connection(*args, **kwargs):
 _AUTO_ATTACH_PARAMS = {
     "autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True, "filter": [{"type": "page"}]
 }
+_DOCUMENT_FETCH_PARAMS = {
+    "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
+}
 
 
 class Test_BrowserConnection___init__(TestCase):
@@ -1541,6 +1544,19 @@ class Test_BrowserConnection___init__(TestCase):
         producerClass.return_value.start.assert_called_once_with()
         self.assertEqual(producerClass.return_value, connection.producer)
         self.assertEqual(onNewPage, connection._on_new_page)
+        self.assertEqual(
+            [
+                {"id": 1, "method": "Target.setAutoAttach", "params": _AUTO_ATTACH_PARAMS},
+                {"id": 2, "method": "Fetch.enable", "params": _DOCUMENT_FETCH_PARAMS},
+            ],
+            _sent_messages(connection),
+        )
+
+    @patch(MODULE_PATH + "_WSMessageProducer")
+    def test_without_new_page_handler(self, _producerClass):
+
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
         self.assertEqual(
             [{"id": 1, "method": "Target.setAutoAttach", "params": _AUTO_ATTACH_PARAMS}],
             _sent_messages(connection),
@@ -1693,10 +1709,20 @@ class Test_BrowserConnection__process_message(TestCase):
 
         onAttachedToTarget.assert_called_once_with(params)
 
+    @patch.object(_BrowserConnection, "_on_document_request_paused")
+    def test_document_request_paused(self, onDocumentRequestPaused, _producerClass):
+        connection = _new_connection("ws://localhost/browser", 5)
+        params = _paused_params()
+
+        connection._process_message({"method": "Fetch.requestPaused", "params": params})
+
+        onDocumentRequestPaused.assert_called_once_with(params)
+
     def test_detached_from_target(self, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
         session = MagicMock(target_id="new-tab")
         connection.register("session1", session)
+        connection._new_page_sessions["new-tab"] = session
 
         connection._process_message(
             {"method": "Target.detachedFromTarget", "params": {"sessionId": "session1", "targetId": "new-tab"}}
@@ -1704,6 +1730,7 @@ class Test_BrowserConnection__process_message(TestCase):
 
         session.on_detached.assert_called_once_with("Target new-tab was detached")
         self.assertEqual({}, connection._sessions)
+        self.assertEqual({}, connection._new_page_sessions)
 
     def test_unknown_detached_from_target(self, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
@@ -1732,15 +1759,24 @@ class Test_BrowserConnection__on_attached_to_target(TestCase):
         onNewPage.assert_called_once_with(params)
         self.assertEqual([_RESUME_MESSAGE], _sent_messages(connection))
 
-    def test_new_page_resumed_by_its_session(self, _producerClass):
+    @parameterized.expand([
+        ("network_enabled", True, {"new-tab": "session"}),
+        ("network_disabled", False, {}),
+    ])
+    def test_new_page_resumed_by_its_session(self, _producerClass, _name, networkEnabled, expectedNewPageSessions):
         session = MagicMock()
+        session.is_domain_enabled.return_value = networkEnabled
         connection = _new_connection("ws://localhost/browser", 5)
         connection._on_new_page = lambda params: connection.register(params["sessionId"], session)
 
         connection._on_attached_to_target(_attached_params())
 
         session.execute_async.assert_called_once_with("Runtime", "runIfWaitingForDebugger")
+        session.is_domain_enabled.assert_called_once_with("Network")
         self.assertEqual([], _sent_messages(connection))
+        self.assertEqual(
+            {targetId: session for targetId in expectedNewPageSessions}, connection._new_page_sessions
+        )
 
     @patch(MODULE_PATH + "logging")
     def test_new_page_handler_fails(self, _logging, _producerClass):
@@ -1805,6 +1841,83 @@ class Test_BrowserConnection__on_attached_to_target(TestCase):
 
         onNewPage.assert_not_called()
         self.assertEqual([_RESUME_MESSAGE, _DETACH_MESSAGE], _sent_messages(connection))
+
+
+def _paused_params(frame_id="new-tab", network_id=None, method="GET", headers=None):
+    params = {
+        "requestId": "interception-1",
+        "frameId": frame_id,
+        "resourceType": "Document",
+        "request": {
+            "url": "https://example.com/page",
+            "method": method,
+            "headers": {"Referer": "https://example.com/"} if headers is None else headers,
+        },
+    }
+    if network_id:
+        params["networkId"] = network_id
+    return params
+
+
+_CONTINUE_MESSAGE = {"id": 1, "method": "Fetch.continueRequest", "params": {"requestId": "interception-1"}}
+_FAIL_MESSAGE = {
+    "id": 1, "method": "Fetch.failRequest", "params": {"requestId": "interception-1", "errorReason": "Aborted"}
+}
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection__on_document_request_paused(TestCase):
+
+    @patch(MODULE_PATH + "logging")
+    def test_navigates_again(self, _logging, _producerClass):
+        connection = _new_connection("ws://localhost/browser", 5)
+        session = MagicMock()
+        connection._new_page_sessions["new-tab"] = session
+
+        connection._on_document_request_paused(_paused_params())
+
+        self.assertEqual([_FAIL_MESSAGE], _sent_messages(connection))
+        session.execute_async.assert_called_once_with(
+            "Page", "navigate",
+            {
+                "url": "https://example.com/page",
+                "transitionType": "link",
+                "referrer": "https://example.com/",
+                "referrerPolicy": "unsafeUrl",
+            }
+        )
+        self.assertEqual({}, connection._new_page_sessions)
+
+    @patch(MODULE_PATH + "logging")
+    def test_navigates_again_without_referrer(self, _logging, _producerClass):
+        connection = _new_connection("ws://localhost/browser", 5)
+        session = MagicMock()
+        connection._new_page_sessions["new-tab"] = session
+
+        connection._on_document_request_paused(_paused_params(headers={}))
+
+        self.assertEqual([_FAIL_MESSAGE], _sent_messages(connection))
+        session.execute_async.assert_called_once_with(
+            "Page", "navigate", {"url": "https://example.com/page", "transitionType": "link"}
+        )
+
+    @parameterized.expand([
+        ("seen_by_the_page", _paused_params(network_id="network-1"), {}),
+        ("post", _paused_params(method="POST"), {}),
+        ("not_a_new_page", _paused_params(frame_id="frame"), {"new-tab": "session"}),
+    ])
+    def test_continues(self, _producerClass, _name, params, expectedNewPageSessions):
+        connection = _new_connection("ws://localhost/browser", 5)
+        session = MagicMock()
+        connection._new_page_sessions["new-tab"] = session
+
+        connection._on_document_request_paused(params)
+
+        self.assertEqual([_CONTINUE_MESSAGE], _sent_messages(connection))
+        session.execute_async.assert_not_called()
+        self.assertEqual(
+            {targetId: session for targetId in expectedNewPageSessions}, connection._new_page_sessions
+        )
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
