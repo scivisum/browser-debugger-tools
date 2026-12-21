@@ -44,9 +44,10 @@ class _WSMessageProducer(Thread):
     _BLOCKED_TIMEOUT = 5
     _POLL_INTERVAL = 1  # How long to wait for new ws messages
 
-    def __init__(self, ws_url, send_queue, on_message):
+    def __init__(self, ws_url, send_queue, on_message, suppress_origin=False):
         super(_WSMessageProducer, self).__init__()
         self._ws_url = ws_url
+        self._suppress_origin = suppress_origin
         self._send_queue = send_queue
         self._on_message = on_message
         self._last_ws_attempt = None
@@ -62,8 +63,12 @@ class _WSMessageProducer(Thread):
 
     def _get_websocket(self):
         logging.info(f"Connecting to websocket {self._ws_url}")
+        if self._suppress_origin:
+            kwargs = {"suppress_origin": True}
+        else:
+            kwargs = {}
         ws = websocket.create_connection(
-            self._ws_url, timeout=self._CONN_TIMEOUT
+            self._ws_url, timeout=self._CONN_TIMEOUT, **kwargs
         )
         ws.settimeout(0)  # Don"t wait for new messages
         return ws
@@ -217,6 +222,24 @@ class _Target:
 
     def detach(self):
         self.wsm.close()
+
+
+class _FlatTarget(_Target):
+    """ A target attached through a flat session on the browser websocket,
+    rather than its own websocket. """
+
+    def __init__(
+            self, info: dict, timeout, connection: "_BrowserConnection", session_id: str, domains=None
+    ):
+        super().__init__(info, timeout, domains=domains)
+        self._connection = connection
+        self._session_id = session_id
+
+    def attach(self):
+        self.wsm = _FlatSessionManager(
+            self._connection, self.id, self._session_id, self._timeout, domains=self._domains
+        )
+        self.dom_manager = _DOMManager(self.wsm)
 
 
 class ServiceWorkerTarget(_Target):
@@ -465,6 +488,174 @@ class _WSSessionManager:
 
     def clear_results(self):
         self._results = {}
+
+
+class _BrowserConnection:
+    """ A browser level websocket that multiplexes flat sessions for attached targets. """
+
+    def __init__(self, ws_url, timeout):
+        self.ws_url = ws_url
+        self.timeout = timeout
+        self._send_queue = collections.deque()
+        self._sessions: Dict[str, "_FlatSessionManager"] = {}
+        self._results = {}
+        self._awaited_result_ids = set()
+        self._command_ids = itertools.count(1)
+        self._lock = RLock()
+        self.producer: Optional[_WSMessageProducer] = None
+        self._connect()
+
+    def __del__(self):
+        self.close()
+
+    def _connect(self):
+        self.producer = _WSMessageProducer(
+            self.ws_url, self._send_queue, self._process_message, suppress_origin=True
+        )
+        self.producer.start()
+
+    def reconnect(self, old_producer):
+        """ Replaces the given producer, unless another caller already replaced it. """
+        with self._lock:
+            if self.producer is old_producer:
+                old_producer.close()
+                self._connect()
+
+    def check(self):
+        producer = self.producer
+        try:
+            producer.health_check()
+        except (websocket.WebSocketConnectionClosedException, WebSocketBlockedException):
+            self.reconnect(producer)
+
+    def close(self):
+        producer = getattr(self, "producer", None)
+        if producer:
+            producer.stop()
+            producer.join(timeout=5)
+            if producer.is_alive():
+                producer.close()
+
+    def register(self, session_id, session):
+        with self._lock:
+            self._sessions[session_id] = session
+
+    def unregister(self, session_id):
+        with self._lock:
+            self._sessions.pop(session_id, None)
+
+    def send(self, message: dict):
+        self._send_queue.append(json.dumps(message, sort_keys=True))
+        self.producer.poll_signal.set()
+
+    def send_async(self, domain, method, params=None, session_id=None):
+        message = {
+            "id": next(self._command_ids),
+            "method": f"{domain}.{method}",
+            "params": params or {}
+        }
+        if session_id:
+            message["sessionId"] = session_id
+        self.send(message)
+        return message["id"]
+
+    def execute(self, domain, method, params=None):
+        """ Executes a browser level command and waits for its result. """
+        command_id = next(self._command_ids)
+        self._awaited_result_ids.add(command_id)
+        try:
+            self.send(
+                {
+                    "id": command_id,
+                    "method": f"{domain}.{method}",
+                    "params": params or {}
+                }
+            )
+            timer = _Timer(self.timeout)
+            while not timer.timed_out:
+                if command_id in self._results:
+                    message = self._results.pop(command_id)
+                    _WSSessionManager._raise_for_result_error(message)
+                    return message.get("result")
+                self.check()
+                self.producer.poll_signal.set()
+                time.sleep(0.01)
+            raise DevToolsTimeoutException(
+                f"Reached timeout limit of {self.timeout}, waiting for a response to {domain}.{method}"
+            )
+        finally:
+            self._awaited_result_ids.discard(command_id)
+
+    def attach_to_target(self, target_id) -> str:
+        return self.execute(
+            "Target", "attachToTarget",
+            {"targetId": target_id, "flatten": True}
+        )["sessionId"]
+
+    def _process_message(self, message):
+        session_id = message.get("sessionId")
+        if session_id is not None:
+            session = self._sessions.get(session_id)
+            if session:
+                session._process_message(message)
+        elif "id" in message:
+            if message["id"] in self._awaited_result_ids:
+                self._results[message["id"]] = message
+            elif "error" in message:
+                logging.debug(f"Browser command failed: {message}")
+
+
+class _FlatSessionManager(_WSSessionManager):
+    """ A session manager for a target attached via a flat session on a _BrowserConnection.
+
+        Domains are enabled without waiting for results, because a target paused on start
+        won't respond to renderer commands until it is resumed.
+    """
+
+    def __init__(
+        self, connection: _BrowserConnection, target_id, session_id, timeout, domains=None
+    ):
+        self._connection = connection
+        self.target_id = target_id
+        self.session_id = session_id
+        self._closed = False
+        super().__init__(connection.ws_url, timeout, domains=domains)
+
+    def _check_message_producer(self):
+        with self._message_producer_lock:
+            if self._message_producer is self._connection.producer:
+                try:
+                    self._message_producer.health_check()
+                    return
+                except (websocket.WebSocketConnectionClosedException, WebSocketBlockedException):
+                    self._increment_message_producer_not_ok()
+                    self._connection.reconnect(self._message_producer)
+            # The browser connection has been replaced, so the session must be attached again
+            self._connection.unregister(self.session_id)
+            self.session_id = self._connection.attach_to_target(self.target_id)
+            self._setup_ws_session()
+
+    def _setup_ws_session(self):
+        self._message_producer = self._connection.producer
+        self._connection.register(self.session_id, self)
+        for domain, params in self._domains.items():
+            if domain != "Fetch":
+                self.execute_async(domain, "enable", params)
+
+    def _send(self, data):
+        self._check_message_producer()
+        data["sessionId"] = self.session_id
+        self._connection.send(data)
+
+    def close(self):
+        if getattr(self, "_closed", True):
+            return
+        self._closed = True
+        self._connection.unregister(self.session_id)
+        self._connection.send_async(
+            "Target", "detachFromTarget",
+            {"sessionId": self.session_id}
+        )
 
 
 class _DOMManager:

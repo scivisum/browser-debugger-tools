@@ -21,7 +21,8 @@ from browserdebuggertools.exceptions import (
     MaxRetriesException, ResourceNotFoundError, TargetNotAttachedError, TargetNotFoundError
 )
 from browserdebuggertools.targets_manager import (
-    _WSSessionManager, _WSMessageProducer, TargetsManager, _Target, _DOMManager
+    _WSSessionManager, _WSMessageProducer, TargetsManager, _Target, _DOMManager, _BrowserConnection,
+    _FlatSessionManager, _FlatTarget
 )
 
 MODULE_PATH = "browserdebuggertools.targets_manager."
@@ -1580,3 +1581,287 @@ class Test__DOMManager_describe_node(DOMManagerTest):
         self.socket_handler.execute.assert_called_once_with(
             "DOM", "describeNode", {"nodeId": "node-id"}
         )
+
+
+def _sent_messages(connection):
+    return [json.loads(message) for message in connection._send_queue]
+
+
+class Test_BrowserConnection___init__(TestCase):
+
+    @patch(MODULE_PATH + "_WSMessageProducer")
+    def test(self, producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        producerClass.assert_called_once_with(
+            "ws://localhost/browser", connection._send_queue, connection._process_message, suppress_origin=True
+        )
+        producerClass.return_value.start.assert_called_once_with()
+        self.assertEqual(producerClass.return_value, connection.producer)
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection_send_async(TestCase):
+
+    def test_browser_command(self, producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        commandId = connection.send_async("Target", "setDiscoverTargets", {"discover": True})
+
+        self.assertEqual(1, commandId)
+        self.assertEqual(
+            [{"id": 1, "method": "Target.setDiscoverTargets", "params": {"discover": True}}],
+            _sent_messages(connection),
+        )
+        producerClass.return_value.poll_signal.set.assert_called_once_with()
+
+    def test_session_command(self, producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection.send_async("Target", "setDiscoverTargets")
+
+        connection.send_async("Runtime", "runIfWaitingForDebugger", session_id="session1")
+
+        self.assertEqual(
+            {"id": 2, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
+            _sent_messages(connection)[1],
+        )
+
+
+@patch(MODULE_PATH + "time.sleep")
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection_execute(TestCase):
+
+    def test_result(self, _producerClass, sleep):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        sleep.side_effect = lambda _: connection._process_message({"id": 1, "result": {"sessionId": "session1"}})
+
+        result = connection.execute("Target", "attachToTarget", {"targetId": "new-tab"})
+
+        self.assertEqual({"sessionId": "session1"}, result)
+        self.assertEqual(
+            [{"id": 1, "method": "Target.attachToTarget", "params": {"targetId": "new-tab"}}],
+            _sent_messages(connection),
+        )
+        self.assertEqual(set(), connection._awaited_result_ids)
+        self.assertEqual({}, connection._results)
+
+    def test_error(self, _producerClass, sleep):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        sleep.side_effect = lambda _: connection._process_message(
+            {"id": 1, "error": {"code": -32000, "message": "No target with given id found"}}
+        )
+
+        with self.assertRaisesRegex(ResourceNotFoundError, "No target with given id found"):
+            connection.execute("Target", "attachToTarget", {"targetId": "new-tab"})
+
+        self.assertEqual(set(), connection._awaited_result_ids)
+
+    @patch(MODULE_PATH + "_Timer")
+    def test_timeout(self, timer, _producerClass, _sleep):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        timer.return_value.timed_out = True
+
+        with self.assertRaisesRegex(DevToolsTimeoutException, "Target.attachToTarget"):
+            connection.execute("Target", "attachToTarget", {"targetId": "new-tab"})
+
+        self.assertEqual(set(), connection._awaited_result_ids)
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection_attach_to_target(TestCase):
+
+    def test(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        with patch.object(connection, "execute", return_value={"sessionId": "session1"}) as executeMock:
+            sessionId = connection.attach_to_target("new-tab")
+
+        self.assertEqual("session1", sessionId)
+        executeMock.assert_called_once_with("Target", "attachToTarget", {"targetId": "new-tab", "flatten": True})
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection__process_message(TestCase):
+
+    def test_session_message(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = MagicMock()
+        connection.register("session1", session)
+        message = {"sessionId": "session1", "method": "Network.requestWillBeSent", "params": {}}
+
+        connection._process_message(message)
+
+        session._process_message.assert_called_once_with(message)
+
+    def test_unknown_session_message(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = MagicMock()
+        connection.register("session1", session)
+        connection.unregister("session1")
+
+        connection._process_message({"sessionId": "session1", "method": "Network.requestWillBeSent"})
+
+        session._process_message.assert_not_called()
+
+    def test_unawaited_result(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        connection._process_message({"id": 1, "result": {}})
+
+        self.assertEqual({}, connection._results)
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection_reconnect(TestCase):
+
+    def test_current_producer(self, producerClass):
+        oldProducer, newProducer = MagicMock(), MagicMock()
+        producerClass.side_effect = [oldProducer, newProducer]
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        connection.reconnect(oldProducer)
+
+        oldProducer.close.assert_called_once_with()
+        newProducer.start.assert_called_once_with()
+        self.assertEqual(newProducer, connection.producer)
+
+    def test_already_replaced(self, producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        staleProducer = MagicMock()
+
+        connection.reconnect(staleProducer)
+
+        staleProducer.close.assert_not_called()
+        self.assertEqual(producerClass.return_value, connection.producer)
+        self.assertEqual(1, producerClass.call_count)
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_BrowserConnection_check(TestCase):
+
+    @patch.object(_BrowserConnection, "reconnect")
+    def test_unhealthy(self, reconnect, producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        producerClass.return_value.health_check.side_effect = WebSocketConnectionClosedException()
+
+        connection.check()
+
+        reconnect.assert_called_once_with(producerClass.return_value)
+
+    @patch.object(_BrowserConnection, "reconnect")
+    def test_healthy(self, reconnect, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        connection.check()
+
+        reconnect.assert_not_called()
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_FlatSessionManager___init__(TestCase):
+
+    def test(self, producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        session = _FlatSessionManager(
+            connection, "new-tab", "session1", 5, domains={"Network": {}, "Fetch": {}, "Page": {}}
+        )
+
+        self.assertEqual(1, producerClass.call_count)
+        self.assertEqual(connection.producer, session._message_producer)
+        self.assertEqual(session, connection._sessions["session1"])
+        self.assertEqual([
+            {"id": 1, "method": "Network.enable", "params": {}, "sessionId": "session1"},
+            {"id": 2, "method": "Page.enable", "params": {}, "sessionId": "session1"},
+        ], _sent_messages(connection))
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_FlatSessionManager_execute_async(TestCase):
+
+    def test(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+
+        resultId = session.execute_async("Network", "setBlockedURLs", {"urls": ["*.png"]})
+
+        self.assertEqual(1, resultId)
+        self.assertEqual(
+            [{"id": 1, "method": "Network.setBlockedURLs", "params": {"urls": ["*.png"]}, "sessionId": "session1"}],
+            _sent_messages(connection),
+        )
+
+    def test_result(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+        resultId = session.execute_async("Runtime", "evaluate", {"expression": "1"})
+
+        connection._process_message({"id": resultId, "sessionId": "session1", "result": {"value": 1}})
+
+        self.assertEqual({"value": 1}, session.get_result(resultId))
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_FlatSessionManager_close(TestCase):
+
+    def test(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+
+        session.close()
+        session.close()
+
+        self.assertNotIn("session1", connection._sessions)
+        self.assertEqual(
+            [{"id": 1, "method": "Target.detachFromTarget", "params": {"sessionId": "session1"}}],
+            _sent_messages(connection),
+        )
+
+
+@patch.object(_BrowserConnection, "attach_to_target")
+@patch(MODULE_PATH + "_WSMessageProducer")
+class Test_FlatSessionManager__check_message_producer(TestCase):
+
+    def test_healthy(self, _producerClass, attachToTarget):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+
+        session._check_message_producer()
+
+        attachToTarget.assert_not_called()
+        self.assertEqual("session1", session.session_id)
+
+    def test_connection_replaced(self, producerClass, attachToTarget):
+        oldProducer, newProducer = MagicMock(), MagicMock()
+        producerClass.side_effect = [oldProducer, newProducer]
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(connection, "new-tab", "session1", 5, domains={"Network": {}})
+        connection.reconnect(oldProducer)
+        connection._send_queue.clear()
+        attachToTarget.return_value = "session2"
+
+        session._check_message_producer()
+
+        attachToTarget.assert_called_once_with("new-tab")
+        self.assertEqual("session2", session.session_id)
+        self.assertEqual(newProducer, session._message_producer)
+        self.assertEqual({"session2": session}, connection._sessions)
+        self.assertEqual(
+            [{"id": 2, "method": "Network.enable", "params": {}, "sessionId": "session2"}],
+            _sent_messages(connection),
+        )
+
+    def test_unhealthy(self, producerClass, attachToTarget):
+        oldProducer, newProducer = MagicMock(), MagicMock()
+        producerClass.side_effect = [oldProducer, newProducer]
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+        oldProducer.health_check.side_effect = WebSocketConnectionClosedException()
+        attachToTarget.return_value = "session2"
+
+        session._check_message_producer()
+
+        oldProducer.close.assert_called_once_with()
+        self.assertEqual(newProducer, connection.producer)
+        self.assertEqual(newProducer, session._message_producer)
+        self.assertEqual("session2", session.session_id)
