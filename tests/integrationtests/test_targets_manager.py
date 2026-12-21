@@ -9,7 +9,7 @@ import websocket
 
 from browserdebuggertools.exceptions import DevToolsTimeoutException, MaxRetriesException
 from browserdebuggertools.targets_manager import (
-    _WSSessionManager, _WSMessageProducer
+    _SessionManager, _WSMessageProducer, _BrowserConnection
 )
 
 MODULE_PATH = "browserdebuggertools.WSSessionManager."
@@ -63,16 +63,25 @@ class _DummyBrowserWebsocket(_DummyWebsocket):
         self.queue.append(json.dumps(response))
 
 
-class FullWebSocket(_DummyWebsocket):
+def _session_manager(timeout, domains=None, wait_for_domains=False):
+    """ Creates a session manager attached over a browser connection, which uses the patched websocket """
+    connection = _BrowserConnection("ws://foo:8988/devtools/browser", timeout)
+    return _SessionManager(
+        connection, _DummyBrowserWebsocket.TARGET_ID, _DummyBrowserWebsocket.SESSION_ID, timeout, domains,
+        wait_for_domains=wait_for_domains
+    )
+
+
+class FullWebSocket(_DummyBrowserWebsocket):
 
     def send(self, data):
         super(FullWebSocket, self).send(data)
         for i in range(9999):
-            result = {"method": "Network.Something", "params": {"index": i}}
+            result = {"method": "Network.Something", "params": {"index": i}, "sessionId": self.SESSION_ID}
             self.queue.append(json.dumps(result))
 
 
-class Test_WSSessionManager__execute(TestCase):
+class Test_SessionManager__execute(TestCase):
     """ It's very hard to make this test fail, but it will catch major regressions
     """
     def setUp(self):
@@ -87,9 +96,9 @@ class Test_WSSessionManager__execute(TestCase):
 
     def test_no_dupe_ids(self):
         with patch.object(
-            _WSMessageProducer, "_get_websocket", new=MagicMock(return_value=_DummyWebsocket())
+            _WSMessageProducer, "_get_websocket", new=MagicMock(return_value=_DummyBrowserWebsocket())
         ):
-            self.session_manager = _WSSessionManager("ws://foo:8988", 1, {"Network": {}})
+            self.session_manager = _session_manager(1, {"Network": {}})
             self.ids = []
 
             def _send(message):
@@ -103,7 +112,7 @@ class Test_WSSessionManager__execute(TestCase):
             self.assertEqual(len(set(self.ids)), len(self.ids))
 
 
-class Test_WSSessionManager_get_events(TestCase):
+class Test_SessionManager_get_events(TestCase):
     """ It's very hard to make this test fail, but it will catch major regressions
     """
 
@@ -112,7 +121,7 @@ class Test_WSSessionManager_get_events(TestCase):
         with patch.object(
             _WSMessageProducer, "_get_websocket", new=MagicMock(return_value=self.ws)
         ):
-            self.session_manager = _WSSessionManager("ws://foo:8988", 1, domains={"Network": {}})
+            self.session_manager = _session_manager(1, domains={"Network": {}}, wait_for_domains=True)
 
             events = list(reversed(self.session_manager.get_events("Network", clear=True)))
 
@@ -133,13 +142,13 @@ class Test_WSSessionManager_get_events(TestCase):
             )
 
 
-class Test_WSSessionManager_wait_for_result(TestCase):
+class Test_SessionManager_wait_for_result(TestCase):
 
     def test_no_messages_with_result_timeout(self):
 
         with patch.object(_WSMessageProducer, "_get_websocket",
-                          new=MagicMock(return_value=_DummyWebsocket())):
-            self.session_manager = _WSSessionManager("ws://foo:8988", 1)
+                          new=MagicMock(return_value=_DummyBrowserWebsocket())):
+            self.session_manager = _session_manager(1)
 
             with self.assertRaises(DevToolsTimeoutException):
                 self.session_manager._wait_for_result(99)
@@ -148,18 +157,18 @@ class Test_WSSessionManager_wait_for_result(TestCase):
 
         with patch.object(
             _WSMessageProducer, "_get_websocket",
-            new=MagicMock(return_value=_DummyWebsocket())
+            new=MagicMock(return_value=_DummyBrowserWebsocket())
         ):
-            self.session_manager = _WSSessionManager("ws://foo:8988", 1)
+            self.session_manager = _session_manager(1)
 
             with self.assertRaises(DevToolsTimeoutException):
                 self.session_manager._message_producer.ws.set_recv_message(
-                    {"method": "Network.Something", "params": {}}
+                    {"method": "Network.Something", "params": {}, "sessionId": _DummyBrowserWebsocket.SESSION_ID}
                 )
                 self.session_manager._wait_for_result(99)
 
 
-class BlockingWS(_DummyWebsocket):
+class BlockingWS(_DummyBrowserWebsocket):
 
     blocked = 0
 
@@ -186,7 +195,7 @@ class TimeoutBlockingWS(BlockingWS):
         pass
 
 
-class ExceptionThrowingWS(_DummyWebsocket):
+class ExceptionThrowingWS(_DummyBrowserWebsocket):
 
     exceptions = 0
 
@@ -208,24 +217,23 @@ class ExceptionThrowingWS(_DummyWebsocket):
         pass
 
 
-class Test_WSSessionManager_blocked_with_domains(TestCase):
+class Test_SessionManager_blocked_with_domains(TestCase):
     """ We need this test to prove we have fixed the problem of a message producer being blocked.
         When it tried to recreate the websocket, it shouldn't deadlock.
     """
 
     def tearDown(self):
         self.session_manager.close()
+        self.session_manager._connection.close()
 
     def test_deadlock(self):
 
         with patch.object(
             _WSMessageProducer, "_get_websocket",
-            new=MagicMock(return_value=_DummyWebsocket())
+            new=MagicMock(return_value=_DummyBrowserWebsocket())
         ):
 
-            self.session_manager = _WSSessionManager(
-                "ws://localhost:2", 1234, domains={"Network": {}}
-            )
+            self.session_manager = _session_manager(1234, domains={"Network": {}})
             # The first message producer and web socket are clocked.
             # When the ws session is recreated we get a new one which won't be blocked.
             self.session_manager._message_producer._BLOCKED_TIMEOUT = -1
@@ -233,7 +241,7 @@ class Test_WSSessionManager_blocked_with_domains(TestCase):
             self.session_manager.execute("Network", "enable")
 
 
-class Test_WSSessionManager_execute(TestCase):
+class Test_SessionManager_execute(TestCase):
 
     @staticmethod
     def resetWS():
@@ -252,13 +260,14 @@ class Test_WSSessionManager_execute(TestCase):
     def tearDown(self):
         self.session_manager._message_producer.ws.unblock()
         self.session_manager.close()
+        self.session_manager._connection.close()
 
     def test_thread_blocked_once(self):
 
         with patch.object(_WSMessageProducer, "_get_websocket",
                           new=MagicMock(return_value=BlockingWS(times_to_block=1))):
 
-            self.session_manager = _WSSessionManager("ws://foo:8988", 30)
+            self.session_manager = _session_manager(30)
 
             start = time.time()
             self.session_manager.execute("Network", "enable")
@@ -273,7 +282,7 @@ class Test_WSSessionManager_execute(TestCase):
         with patch.object(_WSMessageProducer, "_get_websocket",
                           new=MagicMock(return_value=BlockingWS(times_to_block=2))):
 
-            self.session_manager = _WSSessionManager("ws://foo:8988", 30)
+            self.session_manager = _session_manager(30)
             self.resetWS()
             start = time.time()
             self.session_manager.execute("Network", "enable")
@@ -285,7 +294,7 @@ class Test_WSSessionManager_execute(TestCase):
         with patch.object(_WSMessageProducer, "_get_websocket",
                           new=MagicMock(return_value=TimeoutBlockingWS())):
 
-            self.session_manager = _WSSessionManager("ws://foo:8988", 3)
+            self.session_manager = _session_manager(3)
             self.resetWS()
             start = time.time()
             with self.assertRaises(DevToolsTimeoutException):
@@ -297,7 +306,7 @@ class Test_WSSessionManager_execute(TestCase):
         with patch.object(_WSMessageProducer, "_get_websocket",
                           new=MagicMock(return_value=BlockingWS(times_to_block=4))):
 
-            self.session_manager = _WSSessionManager("ws://foo:8988", 60)
+            self.session_manager = _session_manager(60)
             self.resetWS()
             start = time.time()
             with self.assertRaises(MaxRetriesException):
@@ -310,7 +319,7 @@ class Test_WSSessionManager_execute(TestCase):
         with patch.object(_WSMessageProducer, "_get_websocket",
                           new=MagicMock(return_value=ExceptionThrowingWS())):
 
-            self.session_manager = _WSSessionManager("ws://foo:8988", 60)
+            self.session_manager = _session_manager(60)
             self.resetWS()
             start = time.time()
             self.session_manager.execute("Network", "enable")
@@ -321,7 +330,7 @@ class Test_WSSessionManager_execute(TestCase):
         with patch.object(_WSMessageProducer, "_get_websocket",
                           new=MagicMock(return_value=ExceptionThrowingWS(times_to_except=2))):
 
-            self.session_manager = _WSSessionManager("ws://foo:8988", 30)
+            self.session_manager = _session_manager(30)
             self.resetWS()
             start = time.time()
             self.session_manager.execute("Network", "enable")
@@ -332,7 +341,7 @@ class Test_WSSessionManager_execute(TestCase):
         with patch.object(_WSMessageProducer, "_get_websocket",
                           new=MagicMock(return_value=ExceptionThrowingWS(times_to_except=4))):
 
-            self.session_manager = _WSSessionManager("ws://foo:8988", 30)
+            self.session_manager = _session_manager(30)
 
             self.resetWS()
             start = time.time()

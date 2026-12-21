@@ -24,6 +24,16 @@ from browserdebuggertools.exceptions import (
 )
 
 
+class _ConnectionLostError(Exception):
+    """ Raised while attaching a session again, when the browser connection is lost again.
+        It's handled by reconnecting, so it's not a DevToolsException that would detach the session.
+    """
+
+    def __init__(self, producer):
+        super().__init__("The browser connection was lost while attaching a session again")
+        self.producer = producer
+
+
 def _unwrap_json_response(request: Callable) -> Callable:
     def _make_request_and_check_response(*args, **kwargs) -> dict:
         response = request(*args, **kwargs)
@@ -44,10 +54,9 @@ class _WSMessageProducer(Thread):
     _BLOCKED_TIMEOUT = 5
     _POLL_INTERVAL = 1  # How long to wait for new ws messages
 
-    def __init__(self, ws_url, send_queue, on_message, suppress_origin=False):
+    def __init__(self, ws_url, send_queue, on_message):
         super(_WSMessageProducer, self).__init__()
         self._ws_url = ws_url
-        self._suppress_origin = suppress_origin
         self._send_queue = send_queue
         self._on_message = on_message
         self._last_ws_attempt = None
@@ -63,12 +72,12 @@ class _WSMessageProducer(Thread):
 
     def _get_websocket(self):
         logging.info(f"Connecting to websocket {self._ws_url}")
-        if self._suppress_origin:
-            kwargs = {"suppress_origin": True}
-        else:
-            kwargs = {}
+        # websocket-client sends an Origin header (http://<host>:<port>) by default. Since Chrome 111 the
+        # DevTools server rejects websocket connections with a 403 if they have an Origin that isn't allowed
+        # by --remote-allow-origins, e.g. when we connect to the container's IP address rather than localhost.
+        # Connections without an Origin can't come from a web page, so Chrome accepts them without the flag.
         ws = websocket.create_connection(
-            self._ws_url, timeout=self._CONN_TIMEOUT, **kwargs
+            self._ws_url, timeout=self._CONN_TIMEOUT, suppress_origin=True
         )
         ws.settimeout(0)  # Don"t wait for new messages
         return ws
@@ -205,7 +214,7 @@ class _Target:
         self._connection = connection
         self._session_id = session_id
         self._domains = domains or {}
-        self.wsm: Optional[_WSSessionManager] = None
+        self.wsm: Optional[_SessionManager] = None
         self.dom_manager: Optional[_DOMManager] = None
 
     def __repr__(self):
@@ -230,7 +239,7 @@ class _Target:
         may_be_paused = self._session_id is not None
         if not may_be_paused:
             self._session_id = self._connection.attach_to_target(self.id)
-        self.wsm = _FlatSessionManager(
+        self.wsm = _SessionManager(
             self._connection, self.id, self._session_id, self._timeout, domains=self._domains,
             wait_for_domains=not may_be_paused
         )
@@ -253,12 +262,22 @@ class EventHandlers(NamedTuple):
     javascriptDialog: JavascriptDialogEventHandler
 
 
-class _WSSessionManager:
-    MAX_RETRY_THREADS = 3
-    RETRY_COUNT_TIMEOUT = 300  # Seconds
+class _SessionManager:
+    """ Manages a target attached via a flat session on a _BrowserConnection.
 
-    def __init__(self, ws_url, timeout, domains=None):
+        :param wait_for_domains: Whether to wait for the domains to be enabled. A target paused on start
+            won't respond to renderer commands until it is resumed, so then they're enabled without waiting.
+    """
 
+    def __init__(
+        self, connection: "_BrowserConnection", target_id, session_id, timeout, domains=None,
+        wait_for_domains=False
+    ):
+        self._connection = connection
+        self.target_id = target_id
+        self.session_id = session_id
+        self._closed = False
+        self._wait_for_domains = wait_for_domains
         self.timeout = timeout
         self._domains = domains or {}
         self._events = dict([(k, []) for k in self._domains])
@@ -280,75 +299,96 @@ class _WSSessionManager:
         self._result_id_lock = Lock()
         self._events_access_lock = Lock()
 
-        # Used to manage the health of the message producer
-        self._message_producer_lock = RLock()  # Lock making sure we don't create 2 ws connections
-        self._last_not_ok = None
-        self._message_producer_not_ok_count = 0
-        self._send_queue = collections.deque()
+        self._message_producer_lock = RLock()  # Lock making sure we don't attach the session twice
 
         # Used to fail fast instead of waiting for results that will never arrive
         self._detached_reason: Optional[str] = None
         self._crash_count = 0
 
-        self.ws_url = ws_url
         self._message_producer = None
 
-        self._setup_ws_session()
+        self._setup_session()
 
     def __del__(self):
         self.close()
 
     def _check_message_producer(self):
-        """ Checks if the websocket is healthy and recreates the connection if not
+        """ Checks the browser connection is healthy, reconnecting and attaching the session again if not.
             Any other failure gets raised since we cant recover from it
         """
         with self._message_producer_lock:
+            while True:
+                self._raise_if_unavailable()
+                producer = self._connection.producer
+                if self._message_producer is producer:
+                    try:
+                        producer.health_check()
+                        return
+                    except (websocket.WebSocketConnectionClosedException, WebSocketBlockedException):
+                        self._connection.reconnect(producer)
+                        continue
+                # The browser connection has been replaced, if this session wasn't attached again
+                # by the reconnect, e.g. because it wasn't registered at the time, attach it now.
+                try:
+                    self.reattach()
+                except _ConnectionLostError as e:
+                    self._connection.reconnect(e.producer)
+
+    def reattach(self, blocking=True) -> bool:
+        """ Attaches a new session to the target, after the previous one was lost with the websocket.
+
+        :param blocking: Whether to wait for another thread attaching this session.
+        :return: False if another thread is attaching this session, so it wasn't attached.
+        :raises _ConnectionLostError: If the browser connection was lost again while attaching.
+        """
+        if not self._message_producer_lock.acquire(blocking=blocking):
+            return False
+        try:
+            if self._closed or self._message_producer is self._connection.producer:
+                return True
+            old_session_id = self.session_id
             try:
-                self._message_producer.health_check()
-            except (websocket.WebSocketConnectionClosedException, WebSocketBlockedException):
-                # If the current ws connection is only blocked, we better make sure we close it
-                # before opening a new one.
-                self._message_producer.close()
-                self._increment_message_producer_not_ok()
-                self._setup_ws_session()
+                self.session_id = self._connection.attach_to_target(self.target_id, reconnect=False)
+            except DevToolsException as e:
+                self._connection.unregister(old_session_id)
+                self.on_detached(f"Failed to attach target {self.target_id} again: {e!r}")
+                return True
+            if self.session_id != old_session_id:
+                self._connection.unregister(old_session_id)
+            # Don't wait, so a failure doesn't stop the other sessions being attached again.
+            self._wait_for_domains = False
+            self._setup_session()
+            return True
+        finally:
+            self._message_producer_lock.release()
 
-    def _increment_message_producer_not_ok(self):
-        now = time.time()
-
-        if self._last_not_ok and (now - self._last_not_ok) > self.RETRY_COUNT_TIMEOUT:
-            self._message_producer_not_ok_count = 0
-
-        self._last_not_ok = now
-        self._message_producer_not_ok_count += 1
-
-        if self._message_producer_not_ok_count > self.MAX_RETRY_THREADS:
-            raise MaxRetriesException(
-                "WS messaging thread not ok %s times within %s seconds" % (
-                    self.MAX_RETRY_THREADS, self.RETRY_COUNT_TIMEOUT
-                )
-            )
-
-    def _setup_ws_session(self):
-
-        self._message_producer = _WSMessageProducer(
-            self.ws_url, self._send_queue, self._process_message
-        )
-        self._message_producer.start()
-
+    def _setup_session(self):
+        self._message_producer = self._connection.producer
+        self._connection.register(self.session_id, self)
+        # Enabled for Inspector.targetCrashed
+        self.execute_async("Inspector", "enable")
         for domain, params in self._domains.items():
             if domain != "Fetch":
-                self.enable_domain(domain, params)
+                if self._wait_for_domains:
+                    self.enable_domain(domain, params)
+                else:
+                    self.execute_async(domain, "enable", params)
 
     def _send(self, data):
-        self._send_queue.append(json.dumps(data, sort_keys=True))
         self._check_message_producer()
+        data["sessionId"] = self.session_id
+        self._connection.send(data)
 
     def close(self):
-        if hasattr(self, "_message_producer") and self._message_producer:
-            self._message_producer.stop()
-            self._message_producer.join(timeout=5)
-            if self._message_producer.is_alive():
-                self._message_producer.close()
+        if getattr(self, "_closed", True):
+            return
+        self._closed = True
+        self._connection.unregister(self.session_id)
+        if not getattr(self, "_detached_reason", None):
+            self._connection.send_async(
+                "Target", "detachFromTarget",
+                {"sessionId": self.session_id}
+            )
 
     def _process_message(self, message):
 
@@ -448,8 +488,6 @@ class _WSSessionManager:
             self._results = {}
             self._next_result_id = 0
 
-            self._send_queue.clear()
-
     def _wait_for_result(self, result_id):
         """ Waits for a result to complete within the timeout duration then returns it.
             Raises a DevToolsTimeoutException if it cannot find the result.
@@ -526,12 +564,14 @@ class _BrowserConnection:
         "autoAttach": True,
         "flatten": True
     }
+    MAX_RETRY_THREADS = 3
+    RETRY_COUNT_TIMEOUT = 300  # Seconds
 
     def __init__(self, ws_url, timeout):
         self.ws_url = ws_url
         self.timeout = timeout
         self._send_queue = collections.deque()
-        self._sessions: Dict[str, "_FlatSessionManager"] = {}
+        self._sessions: Dict[str, "_SessionManager"] = {}
         self._results = {}
         self._awaited_result_ids = set()
         self._command_ids = itertools.count(1)
@@ -539,6 +579,8 @@ class _BrowserConnection:
         self._capturing = False
         self._attaching_target_ids = set()
         self._paused_targets = collections.deque()
+        self._last_not_ok = None
+        self._not_ok_count = 0
         self.producer: Optional[_WSMessageProducer] = None
         self._connect()
 
@@ -547,32 +589,56 @@ class _BrowserConnection:
 
     def _connect(self):
         self.producer = _WSMessageProducer(
-            self.ws_url, self._send_queue, self._process_message, suppress_origin=True
+            self.ws_url, self._send_queue, self._process_message
         )
         self.producer.start()
+
+    def _increment_not_ok(self):
+        now = time.time()
+
+        if self._last_not_ok and (now - self._last_not_ok) > self.RETRY_COUNT_TIMEOUT:
+            self._not_ok_count = 0
+
+        self._last_not_ok = now
+        self._not_ok_count += 1
+
+        if self._not_ok_count > self.MAX_RETRY_THREADS:
+            raise MaxRetriesException(
+                "WS messaging thread not ok %s times within %s seconds" % (
+                    self.MAX_RETRY_THREADS, self.RETRY_COUNT_TIMEOUT
+                )
+            )
 
     def reconnect(self, old_producer):
         """ Replaces the given producer, unless another caller already replaced it.
 
             Sessions don't survive the websocket closing, so every registered session is attached again.
             That happens outside the lock, because attaching waits for messages that are processed
-            under the same lock.
+            under the same lock. A session another thread is attaching is skipped, that thread attaches it.
+            If the connection is lost again while attaching, it's replaced again, until too many retries.
         """
-        with self._lock:
-            if self.producer is not old_producer:
+        while True:
+            with self._lock:
+                if self.producer is not old_producer:
+                    return
+                self._increment_not_ok()
+                old_producer.close()
+                self._connect()
+                self._paused_targets.clear()
+                # Sessions stay registered under their old id until they are attached again,
+                # so they still receive anything sent for them before the websocket closed.
+                sessions = list(self._sessions.values())
+                if self._capturing:
+                    self.send_async(
+                        "Target", "setAutoAttach",
+                        {**self._AUTO_ATTACH_PARAMS, "waitForDebuggerOnStart": True}
+                    )
+            try:
+                for session in sessions:
+                    session.reattach(blocking=False)
                 return
-            old_producer.close()
-            self._connect()
-            self._paused_targets.clear()
-            sessions = list(self._sessions.values())
-            self._sessions.clear()
-            if self._capturing:
-                self.send_async(
-                    "Target", "setAutoAttach",
-                    {**self._AUTO_ATTACH_PARAMS, "waitForDebuggerOnStart": True}
-                )
-        for session in sessions:
-            session.reattach()
+            except _ConnectionLostError as e:
+                old_producer = e.producer
 
     def check(self):
         producer = self.producer
@@ -612,40 +678,60 @@ class _BrowserConnection:
         self.send(message)
         return message["id"]
 
-    def execute(self, domain, method, params=None):
-        """ Executes a browser level command and waits for its result. """
-        command_id = next(self._command_ids)
-        self._awaited_result_ids.add(command_id)
-        try:
-            self.send(
-                {
-                    "id": command_id,
-                    "method": f"{domain}.{method}",
-                    "params": params or {}
-                }
-            )
-            timer = _Timer(self.timeout)
-            while not timer.timed_out:
-                if command_id in self._results:
-                    message = self._results.pop(command_id)
-                    _WSSessionManager._raise_for_result_error(message)
-                    return message.get("result")
-                self.check()
-                self.producer.poll_signal.set()
-                time.sleep(0.01)
-            raise DevToolsTimeoutException(
-                f"Reached timeout limit of {self.timeout}, waiting for a response to {domain}.{method}"
-            )
-        finally:
-            self._awaited_result_ids.discard(command_id)
+    def execute(self, domain, method, params=None, reconnect=True):
+        """ Executes a browser level command and waits for its result.
 
-    def attach_to_target(self, target_id) -> str:
+            A command sent on a websocket that closed won't get a result, so it's sent again
+            on the new websocket.
+
+        :param reconnect: Whether to reconnect if the websocket closes, otherwise _ConnectionLostError is raised.
+        """
+        timer = _Timer(self.timeout)
+        while True:
+            producer = self.producer
+            command_id = next(self._command_ids)
+            self._awaited_result_ids.add(command_id)
+            try:
+                self.send(
+                    {
+                        "id": command_id,
+                        "method": f"{domain}.{method}",
+                        "params": params or {}
+                    }
+                )
+                while not timer.timed_out:
+                    if command_id in self._results:
+                        message = self._results.pop(command_id)
+                        _SessionManager._raise_for_result_error(message)
+                        return message.get("result")
+                    if producer is not self.producer:
+                        break
+                    try:
+                        producer.health_check()
+                    except (websocket.WebSocketConnectionClosedException, WebSocketBlockedException):
+                        if not reconnect:
+                            raise _ConnectionLostError(producer)
+                        self.reconnect(producer)
+                        break
+                    producer.poll_signal.set()
+                    time.sleep(0.01)
+                else:
+                    raise DevToolsTimeoutException(
+                        f"Reached timeout limit of {self.timeout}, waiting for a response to {domain}.{method}"
+                    )
+            finally:
+                self._awaited_result_ids.discard(command_id)
+            if not reconnect:
+                raise _ConnectionLostError(producer)
+
+    def attach_to_target(self, target_id, reconnect=True) -> str:
         with self._lock:
             self._attaching_target_ids.add(target_id)
         try:
             return self.execute(
                 "Target", "attachToTarget",
-                {"targetId": target_id, "flatten": True}
+                {"targetId": target_id, "flatten": True},
+                reconnect=reconnect
             )["sessionId"]
         finally:
             with self._lock:
@@ -740,84 +826,6 @@ class _BrowserConnection:
             session = self._sessions.pop(session_id, None)
         if session:
             session.on_detached(f"Target {session.target_id} was detached")
-
-
-class _FlatSessionManager(_WSSessionManager):
-    """ A session manager for a target attached via a flat session on a _BrowserConnection.
-
-        :param wait_for_domains: Whether to wait for the domains to be enabled. A target paused on start
-            won't respond to renderer commands until it is resumed, so then they're enabled without waiting.
-    """
-
-    def __init__(
-        self, connection: _BrowserConnection, target_id, session_id, timeout, domains=None,
-        wait_for_domains=False
-    ):
-        self._connection = connection
-        self.target_id = target_id
-        self.session_id = session_id
-        self._closed = False
-        self._wait_for_domains = wait_for_domains
-        super().__init__(connection.ws_url, timeout, domains=domains)
-
-    def _check_message_producer(self):
-        with self._message_producer_lock:
-            self._raise_if_unavailable()
-            if self._message_producer is self._connection.producer:
-                try:
-                    self._message_producer.health_check()
-                    return
-                except (websocket.WebSocketConnectionClosedException, WebSocketBlockedException):
-                    self._increment_message_producer_not_ok()
-                    self._connection.reconnect(self._message_producer)
-            # The browser connection has been replaced, if this session wasn't attached again
-            # by the reconnect, e.g. because it wasn't registered at the time, attach it now.
-            if self._message_producer is not self._connection.producer:
-                self.reattach()
-            self._raise_if_unavailable()
-
-    def reattach(self):
-        """ Attaches a new session to the target, after the previous one was lost with the websocket. """
-        with self._message_producer_lock:
-            if self._closed:
-                return
-            self._connection.unregister(self.session_id)
-            try:
-                self.session_id = self._connection.attach_to_target(self.target_id)
-            except DevToolsException as e:
-                self.on_detached(f"Failed to attach target {self.target_id} again: {e!r}")
-                return
-            # Don't wait, so a failure doesn't stop the other sessions being attached again.
-            self._wait_for_domains = False
-            self._setup_ws_session()
-
-    def _setup_ws_session(self):
-        self._message_producer = self._connection.producer
-        self._connection.register(self.session_id, self)
-        # Enabled for Inspector.targetCrashed
-        self.execute_async("Inspector", "enable")
-        for domain, params in self._domains.items():
-            if domain != "Fetch":
-                if self._wait_for_domains:
-                    self.enable_domain(domain, params)
-                else:
-                    self.execute_async(domain, "enable", params)
-
-    def _send(self, data):
-        self._check_message_producer()
-        data["sessionId"] = self.session_id
-        self._connection.send(data)
-
-    def close(self):
-        if getattr(self, "_closed", True):
-            return
-        self._closed = True
-        self._connection.unregister(self.session_id)
-        if not getattr(self, "_detached_reason", None):
-            self._connection.send_async(
-                "Target", "detachFromTarget",
-                {"sessionId": self.session_id}
-            )
 
 
 class _DOMManager:
