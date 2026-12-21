@@ -7,7 +7,7 @@ from multiprocessing.pool import ThreadPool
 
 import websocket
 
-from browserdebuggertools.exceptions import DevToolsTimeoutException, MaxRetriesException
+from browserdebuggertools.exceptions import DevToolsTimeoutException, WebSocketBlockedException
 from browserdebuggertools.targets_manager import (
     _SessionManager, _WSMessageProducer, _BrowserConnection
 )
@@ -125,7 +125,7 @@ class Test_SessionManager_get_events(TestCase):
 
             events = list(reversed(self.session_manager.get_events("Network", clear=True)))
 
-            while self.session_manager._message_producer.ws.queue:
+            while self.session_manager._connection.producer.ws.queue:
                 # Wait until all messages have been processed
                 pass
 
@@ -162,7 +162,7 @@ class Test_SessionManager_wait_for_result(TestCase):
             self.session_manager = _session_manager(1)
 
             with self.assertRaises(DevToolsTimeoutException):
-                self.session_manager._message_producer.ws.set_recv_message(
+                self.session_manager._connection.producer.ws.set_recv_message(
                     {"method": "Network.Something", "params": {}, "sessionId": _DummyBrowserWebsocket.SESSION_ID}
                 )
                 self.session_manager._wait_for_result(99)
@@ -217,30 +217,6 @@ class ExceptionThrowingWS(_DummyBrowserWebsocket):
         pass
 
 
-class Test_SessionManager_blocked_with_domains(TestCase):
-    """ We need this test to prove we have fixed the problem of a message producer being blocked.
-        When it tried to recreate the websocket, it shouldn't deadlock.
-    """
-
-    def tearDown(self):
-        self.session_manager.close()
-        self.session_manager._connection.close()
-
-    def test_deadlock(self):
-
-        with patch.object(
-            _WSMessageProducer, "_get_websocket",
-            new=MagicMock(return_value=_DummyBrowserWebsocket())
-        ):
-
-            self.session_manager = _session_manager(1234, domains={"Network": {}})
-            # The first message producer and web socket are clocked.
-            # When the ws session is recreated we get a new one which won't be blocked.
-            self.session_manager._message_producer._BLOCKED_TIMEOUT = -1
-
-            self.session_manager.execute("Network", "enable")
-
-
 class Test_SessionManager_execute(TestCase):
 
     @staticmethod
@@ -258,36 +234,23 @@ class Test_SessionManager_execute(TestCase):
         BlockingWS.blocked = 2
 
     def tearDown(self):
-        self.session_manager._message_producer.ws.unblock()
+        self.session_manager._connection.producer.ws.unblock()
         self.session_manager.close()
         self.session_manager._connection.close()
 
-    def test_thread_blocked_once(self):
+    def test_thread_blocked(self):
 
         with patch.object(_WSMessageProducer, "_get_websocket",
-                          new=MagicMock(return_value=BlockingWS(times_to_block=1))):
-
-            self.session_manager = _session_manager(30)
-
-            start = time.time()
-            self.session_manager.execute("Network", "enable")
-
-            # todo wtf
-            # We should find the execution result after 5 seconds because
-            # we give the thread 5 seconds to poll before we consider it blocked,
-            self.assertLess(time.time() - start, 10)
-
-    def test_thread_blocked_twice(self):
-
-        with patch.object(_WSMessageProducer, "_get_websocket",
-                          new=MagicMock(return_value=BlockingWS(times_to_block=2))):
+                          new=MagicMock(return_value=BlockingWS())):
 
             self.session_manager = _session_manager(30)
             self.resetWS()
             start = time.time()
-            self.session_manager.execute("Network", "enable")
+            with self.assertRaises(WebSocketBlockedException):
+                self.session_manager.execute("Network", "enable")
 
-            self.assertLess(time.time() - start, 15)
+            # The thread is given 5 seconds to poll before it's considered blocked
+            self.assertLess(time.time() - start, 10)
 
     def test_thread_blocks_causes_timeout(self):
 
@@ -301,50 +264,14 @@ class Test_SessionManager_execute(TestCase):
                 self.session_manager.execute("Network", "enable")
             self.assertLess(time.time() - start, 5)
 
-    def test_max_thread_blocks_exceeded(self):
-
-        with patch.object(_WSMessageProducer, "_get_websocket",
-                          new=MagicMock(return_value=BlockingWS(times_to_block=4))):
-
-            self.session_manager = _session_manager(60)
-            self.resetWS()
-            start = time.time()
-            with self.assertRaises(MaxRetriesException):
-                self.session_manager.execute("Network", "enable")
-
-            self.assertLess(time.time() - start, 25)
-
-    def test_thread_died_once(self):
+    def test_thread_died(self):
 
         with patch.object(_WSMessageProducer, "_get_websocket",
                           new=MagicMock(return_value=ExceptionThrowingWS())):
 
-            self.session_manager = _session_manager(60)
-            self.resetWS()
-            start = time.time()
-            self.session_manager.execute("Network", "enable")
-            self.assertLess(time.time() - start, 10)
-
-    def test_thread_died_twice(self):
-
-        with patch.object(_WSMessageProducer, "_get_websocket",
-                          new=MagicMock(return_value=ExceptionThrowingWS(times_to_except=2))):
-
             self.session_manager = _session_manager(30)
             self.resetWS()
             start = time.time()
-            self.session_manager.execute("Network", "enable")
-            self.assertLess(time.time() - start, 10)
-
-    def test_thread_died_too_many_times(self):
-
-        with patch.object(_WSMessageProducer, "_get_websocket",
-                          new=MagicMock(return_value=ExceptionThrowingWS(times_to_except=4))):
-
-            self.session_manager = _session_manager(30)
-
-            self.resetWS()
-            start = time.time()
-            with self.assertRaises(MaxRetriesException):
+            with self.assertRaises(websocket.WebSocketConnectionClosedException):
                 self.session_manager.execute("Network", "enable")
             self.assertLess(time.time() - start, 10)

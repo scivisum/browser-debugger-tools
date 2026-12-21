@@ -4,7 +4,6 @@ import itertools
 import json
 import socket
 import unittest
-from threading import Event, Thread
 
 import pytest
 import time
@@ -21,11 +20,11 @@ from browserdebuggertools.exceptions import (
     DevToolsException,
     DomainNotEnabledError, DevToolsTimeoutException, MethodNotFoundError,
     InvalidParametersError, WebSocketBlockedException, MessagingThreadIsDeadError,
-    MaxRetriesException, ResourceNotFoundError, TargetCrashedError, TargetNotAttachedError, TargetNotFoundError
+    ResourceNotFoundError, TargetCrashedError, TargetNotAttachedError, TargetNotFoundError
 )
 from browserdebuggertools.targets_manager import (
     _SessionManager, _WSMessageProducer, TargetsManager, _Target, _DOMManager, _BrowserConnection,
-    ServiceWorkerTarget, _ConnectionLostError
+    ServiceWorkerTarget
 )
 
 MODULE_PATH = "browserdebuggertools.targets_manager."
@@ -1562,46 +1561,23 @@ class Test_BrowserConnection_execute(TestCase):
 
         self.assertEqual(set(), connection._awaited_result_ids)
 
-    def test_resent_after_reconnect(self, producerClass, sleep):
-        oldProducer, newProducer = MagicMock(), MagicMock()
-        producerClass.side_effect = [oldProducer, newProducer]
+    @parameterized.expand([
+        ("closed", WebSocketConnectionClosedException()),
+        ("blocked", WebSocketBlockedException()),
+    ])
+    def test_connection_lost(self, producerClass, _sleep, _name, exception):
         connection = _new_connection("ws://localhost/browser", 5)
-        oldProducer.health_check.side_effect = WebSocketConnectionClosedException()
-        sleep.side_effect = lambda _: connection._process_message({"id": 3, "result": {"sessionId": "session1"}})
+        producerClass.return_value.health_check.side_effect = exception
 
-        result = connection.execute("Target", "attachToTarget", {"targetId": "new-tab"})
+        with self.assertRaises(type(exception)):
+            connection.execute("Target", "attachToTarget", {"targetId": "new-tab"})
 
-        self.assertEqual({"sessionId": "session1"}, result)
-        self.assertEqual(newProducer, connection.producer)
-        self.assertEqual([
-            {"id": 1, "method": "Target.attachToTarget", "params": {"targetId": "new-tab"}},
-            {"id": 2, "method": "Target.setAutoAttach", "params": _AUTO_ATTACH_PARAMS},
-            {"id": 3, "method": "Target.attachToTarget", "params": {"targetId": "new-tab"}},
-        ], _sent_messages(connection))
+        self.assertEqual(1, producerClass.call_count)
+        self.assertEqual(
+            [{"id": 1, "method": "Target.attachToTarget", "params": {"targetId": "new-tab"}}],
+            _sent_messages(connection),
+        )
         self.assertEqual(set(), connection._awaited_result_ids)
-
-    @patch.object(_BrowserConnection, "reconnect")
-    def test_connection_lost_without_reconnect(self, reconnect, producerClass, _sleep):
-        connection = _new_connection("ws://localhost/browser", 5)
-        producerClass.return_value.health_check.side_effect = WebSocketConnectionClosedException()
-
-        with self.assertRaises(_ConnectionLostError) as context:
-            connection.execute("Target", "attachToTarget", {"targetId": "new-tab"}, reconnect=False)
-
-        self.assertEqual(producerClass.return_value, context.exception.producer)
-        reconnect.assert_not_called()
-        self.assertEqual(set(), connection._awaited_result_ids)
-
-    def test_connection_replaced_without_reconnect(self, producerClass, sleep):
-        oldProducer, newProducer = MagicMock(), MagicMock()
-        producerClass.side_effect = [oldProducer, newProducer]
-        connection = _new_connection("ws://localhost/browser", 5)
-        sleep.side_effect = lambda _: connection.reconnect(oldProducer)
-
-        with self.assertRaises(_ConnectionLostError) as context:
-            connection.execute("Target", "attachToTarget", {"targetId": "new-tab"}, reconnect=False)
-
-        self.assertEqual(oldProducer, context.exception.producer)
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
@@ -1620,7 +1596,7 @@ class Test_BrowserConnection_attach_to_target(TestCase):
 
         self.assertEqual("session1", sessionId)
         executeMock.assert_called_once_with(
-            "Target", "attachToTarget", {"targetId": "new-tab", "flatten": True}, reconnect=True
+            "Target", "attachToTarget", {"targetId": "new-tab", "flatten": True}
         )
         self.assertEqual(["new-tab"], attachingTargetIds)
         self.assertEqual(set(), connection._attaching_target_ids)
@@ -1770,135 +1746,27 @@ class Test_BrowserConnection__on_attached_to_target(TestCase):
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
-class Test_BrowserConnection_reconnect(TestCase):
-
-    def test_current_producer(self, producerClass):
-        oldProducer, newProducer = MagicMock(), MagicMock()
-        producerClass.side_effect = [oldProducer, newProducer]
-        connection = _new_connection("ws://localhost/browser", 5)
-
-        connection.reconnect(oldProducer)
-
-        oldProducer.close.assert_called_once_with()
-        newProducer.start.assert_called_once_with()
-        self.assertEqual(newProducer, connection.producer)
-        self.assertEqual(
-            [{"id": 1, "method": "Target.setAutoAttach", "params": _AUTO_ATTACH_PARAMS}],
-            _sent_messages(connection),
-        )
-
-    def test_reattaches_sessions(self, producerClass):
-        oldProducer, newProducer = MagicMock(), MagicMock()
-        producerClass.side_effect = [oldProducer, newProducer]
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = MagicMock()
-        connection.register("session1", session)
-
-        connection.reconnect(oldProducer)
-
-        session.reattach.assert_called_once_with(blocking=False)
-        self.assertEqual({"session1": session}, connection._sessions)
-
-    def test_connection_lost_while_reattaching(self, producerClass):
-        firstProducer, secondProducer, thirdProducer = MagicMock(), MagicMock(), MagicMock()
-        producerClass.side_effect = [firstProducer, secondProducer, thirdProducer]
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = MagicMock()
-        session.reattach.side_effect = [_ConnectionLostError(secondProducer), True]
-        connection.register("session1", session)
-
-        connection.reconnect(firstProducer)
-
-        secondProducer.close.assert_called_once_with()
-        self.assertEqual(thirdProducer, connection.producer)
-        self.assertEqual(2, session.reattach.call_count)
-
-    @patch(MODULE_PATH + "_BrowserConnection._increment_not_ok", side_effect=MaxRetriesException("too many"))
-    def test_too_many_retries(self, _incrementNotOk, producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        oldProducer = connection.producer
-
-        with self.assertRaises(MaxRetriesException):
-            connection.reconnect(oldProducer)
-
-        oldProducer.close.assert_not_called()
-        self.assertEqual(1, producerClass.call_count)
-
-    def test_already_replaced(self, producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        staleProducer = MagicMock()
-
-        connection.reconnect(staleProducer)
-
-        staleProducer.close.assert_not_called()
-        self.assertEqual(producerClass.return_value, connection.producer)
-        self.assertEqual(1, producerClass.call_count)
-
-
-@patch(MODULE_PATH + "time.time", MagicMock(return_value=100))
-@patch(MODULE_PATH + "_WSMessageProducer")
-class Test_BrowserConnection__increment_not_ok(TestCase):
-
-    def test_first_failure(self, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-
-        connection._increment_not_ok()
-
-        self.assertEqual(100, connection._last_not_ok)
-        self.assertEqual(1, connection._not_ok_count)
-
-    def test_increment(self, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        connection._last_not_ok = 49
-        connection._not_ok_count = 1
-
-        connection._increment_not_ok()
-
-        self.assertEqual(100, connection._last_not_ok)
-        self.assertEqual(2, connection._not_ok_count)
-
-    def test_timeout_expired(self, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        connection.RETRY_COUNT_TIMEOUT = 50
-        connection._last_not_ok = 49
-        connection._not_ok_count = 3
-
-        connection._increment_not_ok()
-
-        self.assertEqual(100, connection._last_not_ok)
-        self.assertEqual(1, connection._not_ok_count)
-
-    def test_exceeded_max_failures(self, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        connection._last_not_ok = 49
-        connection._not_ok_count = 3
-
-        with self.assertRaises(MaxRetriesException):
-            connection._increment_not_ok()
-
-        self.assertEqual(100, connection._last_not_ok)
-        self.assertEqual(4, connection._not_ok_count)
-
-
-@patch(MODULE_PATH + "_WSMessageProducer")
 class Test_BrowserConnection_check(TestCase):
 
-    @patch.object(_BrowserConnection, "reconnect")
-    def test_unhealthy(self, reconnect, producerClass):
+    @parameterized.expand([
+        ("closed", WebSocketConnectionClosedException()),
+        ("blocked", WebSocketBlockedException()),
+    ])
+    def test_unhealthy(self, producerClass, _name, exception):
         connection = _new_connection("ws://localhost/browser", 5)
-        producerClass.return_value.health_check.side_effect = WebSocketConnectionClosedException()
+        producerClass.return_value.health_check.side_effect = exception
+
+        with self.assertRaises(type(exception)):
+            connection.check()
+
+        self.assertEqual(1, producerClass.call_count)
+
+    def test_healthy(self, producerClass):
+        connection = _new_connection("ws://localhost/browser", 5)
 
         connection.check()
 
-        reconnect.assert_called_once_with(producerClass.return_value)
-
-    @patch.object(_BrowserConnection, "reconnect")
-    def test_healthy(self, reconnect, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-
-        connection.check()
-
-        reconnect.assert_not_called()
+        producerClass.return_value.health_check.assert_called_once_with()
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
@@ -1912,7 +1780,6 @@ class Test_SessionManager___init__(TestCase):
         )
 
         self.assertEqual(1, producerClass.call_count)
-        self.assertEqual(connection.producer, session._message_producer)
         self.assertEqual(session, connection._sessions["session1"])
         self.assertEqual([
             {"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"},
@@ -1937,25 +1804,6 @@ class Test_SessionManager__setup_session(TestCase):
             [{"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"}],
             _sent_messages(connection),
         )
-
-    @patch.object(_BrowserConnection, "attach_to_target", return_value="session2")
-    @patch.object(_SessionManager, "enable_domain")
-    def test_reattach_does_not_wait(self, enableDomain, _attachToTarget, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = _SessionManager(
-            connection, "tab", "session1", 5, domains={"Network": {}}, wait_for_domains=True
-        )
-        enableDomain.reset_mock()
-        connection._send_queue.clear()
-        session._message_producer = MagicMock()
-
-        session.reattach()
-
-        enableDomain.assert_not_called()
-        self.assertEqual([
-            {"id": 2, "method": "Inspector.enable", "params": {}, "sessionId": "session2"},
-            {"id": 3, "method": "Network.enable", "params": {}, "sessionId": "session2"},
-        ], _sent_messages(connection))
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
@@ -2013,123 +1861,44 @@ class Test_SessionManager_close(TestCase):
         self.assertEqual([], _sent_messages(connection))
 
 
-@patch.object(_BrowserConnection, "attach_to_target")
 @patch(MODULE_PATH + "_WSMessageProducer")
 class Test_SessionManager__check_message_producer(TestCase):
 
-    def test_healthy(self, _producerClass, attachToTarget):
+    def test_healthy(self, producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
         session = _SessionManager(connection, "new-tab", "session1", 5)
+        producerClass.return_value.health_check.reset_mock()
 
         session._check_message_producer()
 
-        attachToTarget.assert_not_called()
-        self.assertEqual("session1", session.session_id)
+        producerClass.return_value.health_check.assert_called_once_with()
 
-    def test_connection_replaced(self, producerClass, attachToTarget):
-        oldProducer, newProducer = MagicMock(), MagicMock()
-        producerClass.side_effect = [oldProducer, newProducer]
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = _SessionManager(connection, "new-tab", "session1", 5, domains={"Network": {}})
-        connection.unregister("session1")
-        connection.reconnect(oldProducer)
-        connection._send_queue.clear()
-        attachToTarget.return_value = "session2"
-
-        session._check_message_producer()
-
-        attachToTarget.assert_called_once_with("new-tab", reconnect=False)
-        self.assertEqual("session2", session.session_id)
-        self.assertEqual(newProducer, session._message_producer)
-        self.assertEqual({"session2": session}, connection._sessions)
-        self.assertEqual([
-            {"id": 3, "method": "Inspector.enable", "params": {}, "sessionId": "session2"},
-            {"id": 4, "method": "Network.enable", "params": {}, "sessionId": "session2"},
-        ], _sent_messages(connection))
-
-    def test_detached(self, _producerClass, attachToTarget):
+    def test_detached(self, producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
         session = _SessionManager(connection, "new-tab", "session1", 5)
+        producerClass.return_value.health_check.reset_mock()
         session.on_detached("Target new-tab was detached")
 
         with self.assertRaisesRegex(TargetNotAttachedError, "Target new-tab was detached"):
             session._check_message_producer()
 
-        attachToTarget.assert_not_called()
+        producerClass.return_value.health_check.assert_not_called()
 
-    def test_reattach_fails(self, producerClass, attachToTarget):
-        oldProducer, newProducer = MagicMock(), MagicMock()
-        producerClass.side_effect = [oldProducer, newProducer]
+    @parameterized.expand([
+        ("closed", WebSocketConnectionClosedException()),
+        ("blocked", WebSocketBlockedException()),
+    ])
+    def test_unhealthy(self, producerClass, _name, exception):
         connection = _new_connection("ws://localhost/browser", 5)
         session = _SessionManager(connection, "new-tab", "session1", 5)
-        oldProducer.health_check.side_effect = WebSocketConnectionClosedException()
-        attachToTarget.side_effect = ResourceNotFoundError("No target with given id found")
+        producerClass.return_value.health_check.reset_mock()
+        producerClass.return_value.health_check.side_effect = exception
 
-        with self.assertRaisesRegex(TargetNotAttachedError, "Failed to attach target new-tab again"):
+        with self.assertRaises(type(exception)):
             session._check_message_producer()
 
-        self.assertEqual({}, connection._sessions)
-
-    def test_unhealthy(self, producerClass, attachToTarget):
-        oldProducer, newProducer = MagicMock(), MagicMock()
-        producerClass.side_effect = [oldProducer, newProducer]
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = _SessionManager(connection, "new-tab", "session1", 5)
-        oldProducer.health_check.side_effect = WebSocketConnectionClosedException()
-        attachToTarget.return_value = "session2"
-
-        session._check_message_producer()
-
-        oldProducer.close.assert_called_once_with()
-        attachToTarget.assert_called_once_with("new-tab", reconnect=False)
-        self.assertEqual(newProducer, connection.producer)
-        self.assertEqual(newProducer, session._message_producer)
-        self.assertEqual("session2", session.session_id)
-
-    def test_connection_lost_while_reattaching(self, producerClass, attachToTarget):
-        firstProducer, secondProducer, thirdProducer = MagicMock(), MagicMock(), MagicMock()
-        producerClass.side_effect = [firstProducer, secondProducer, thirdProducer]
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = _SessionManager(connection, "new-tab", "session1", 5)
-        connection.unregister("session1")
-        connection.reconnect(firstProducer)
-        attachToTarget.side_effect = [_ConnectionLostError(secondProducer), "session2"]
-
-        session._check_message_producer()
-
-        secondProducer.close.assert_called_once_with()
-        self.assertEqual(thirdProducer, session._message_producer)
-        self.assertEqual("session2", session.session_id)
-
-
-@patch.object(_BrowserConnection, "attach_to_target", return_value="session2")
-@patch(MODULE_PATH + "_WSMessageProducer")
-class Test_SessionManager_reattach(TestCase):
-
-    def test_locked_by_another_thread(self, _producerClass, attachToTarget):
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = _SessionManager(connection, "new-tab", "session1", 5)
-        session._message_producer = MagicMock()
-        locked, release = Event(), Event()
-        thread = Thread(target=lambda: (session._message_producer_lock.acquire(), locked.set(), release.wait(5)))
-        thread.start()
-        locked.wait(5)
-
-        result = session.reattach(blocking=False)
-
-        release.set()
-        thread.join(5)
-        self.assertFalse(result)
-        attachToTarget.assert_not_called()
-
-    def test_already_attached(self, _producerClass, attachToTarget):
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = _SessionManager(connection, "new-tab", "session1", 5)
-
-        result = session.reattach()
-
-        self.assertTrue(result)
-        attachToTarget.assert_not_called()
+        self.assertEqual(1, producerClass.call_count)
+        self.assertEqual("session1", session.session_id)
 
 
 def _manager_with_connection(**kwargs):
