@@ -19,7 +19,7 @@ from browserdebuggertools.exceptions import (
     DevToolsException,
     DomainNotEnabledError, DevToolsTimeoutException, MethodNotFoundError,
     InvalidParametersError, WebSocketBlockedException, MessagingThreadIsDeadError,
-    MaxRetriesException, ResourceNotFoundError, TargetNotAttachedError, TargetNotFoundError
+    MaxRetriesException, ResourceNotFoundError, TargetCrashedError, TargetNotAttachedError, TargetNotFoundError
 )
 from browserdebuggertools.targets_manager import (
     _WSSessionManager, _WSMessageProducer, TargetsManager, _Target, _DOMManager, _BrowserConnection,
@@ -415,6 +415,12 @@ class Test_WSSessionManager__process_message(SessionManagerTest):
         self.assertIn(mock_event, self.session_manager._events["MockDomain"])
         self.assertTrue(mock_event_handler.handle.called)
 
+    def test_target_crashed(self):
+
+        self.session_manager._process_message({"method": "Inspector.targetCrashed", "params": {}})
+
+        self.assertEqual(1, self.session_manager._crash_count)
+
 
 @patch(MODULE_PATH + "websocket.send", MagicMock())
 class Test_WSSessionManager_execute(SessionManagerTest):
@@ -677,6 +683,32 @@ class Test_WSSessionManager_wait_for_result(SessionManagerTest):
         self.session_manager.timer = MagicMock(timed_out=True)
         with self.assertRaises(DevToolsTimeoutException):
             self.session_manager._wait_for_result(1)
+
+    @patch(MODULE_PATH + "_Timer", new=MagicMock(return_value=MagicMock(timed_out=False)))
+    def test_detached(self):
+        self.session_manager.on_detached("Target 10 was detached")
+
+        with self.assertRaisesRegex(TargetNotAttachedError, "Target 10 was detached"):
+            self.session_manager._wait_for_result(1)
+
+    @patch(MODULE_PATH + "time")
+    @patch(MODULE_PATH + "_Timer", new=MagicMock(return_value=MagicMock(timed_out=False)))
+    def test_crashed(self, mockTime):
+        mockTime.sleep = lambda _wait: self.session_manager._process_message(
+            {"method": "Inspector.targetCrashed", "params": {}}
+        )
+
+        with self.assertRaises(TargetCrashedError):
+            self.session_manager._wait_for_result(1)
+
+    @patch(MODULE_PATH + "_Timer", new=MagicMock(return_value=MagicMock(timed_out=False)))
+    def test_crashed_before_command(self):
+        self.session_manager._crash_count = 1
+        self.session_manager._results[1] = {"value": 1}
+
+        result = self.session_manager._wait_for_result(1)
+
+        self.assertEqual({"value": 1}, result)
 
 
 @patch(MODULE_PATH + "_WSSessionManager._increment_message_producer_not_ok")
@@ -1659,6 +1691,27 @@ class Test_BrowserConnection__process_message(TestCase):
 
         onAttachedToTarget.assert_called_once_with(params)
 
+    def test_detached_from_target(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = MagicMock(target_id="new-tab")
+        connection.register("session1", session)
+
+        connection._process_message(
+            {"method": "Target.detachedFromTarget", "params": {"sessionId": "session1", "targetId": "new-tab"}}
+        )
+
+        session.on_detached.assert_called_once_with("Target new-tab was detached")
+        self.assertEqual({}, connection._sessions)
+
+    def test_unknown_detached_from_target(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        connection._process_message(
+            {"method": "Target.detachedFromTarget", "params": {"sessionId": "session1", "targetId": "new-tab"}}
+        )
+
+        self.assertEqual({}, connection._sessions)
+
 
 @patch(MODULE_PATH + "_WSMessageProducer")
 class Test_BrowserConnection__on_attached_to_target(TestCase):
@@ -1831,6 +1884,20 @@ class Test_BrowserConnection_reconnect(TestCase):
         self.assertEqual(newProducer, connection.producer)
         self.assertEqual([], _sent_messages(connection))
 
+    def test_reattaches_sessions(self, producerClass):
+        oldProducer, newProducer = MagicMock(), MagicMock()
+        producerClass.side_effect = [oldProducer, newProducer]
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        connection._paused_targets.append(_attached_params(session_id="paused"))
+        session = MagicMock()
+        connection.register("session1", session)
+
+        connection.reconnect(oldProducer)
+
+        session.reattach.assert_called_once_with()
+        self.assertEqual({}, connection._sessions)
+        self.assertEqual([], list(connection._paused_targets))
+
     def test_already_replaced(self, producerClass):
         connection = _BrowserConnection("ws://localhost/browser", 5)
         staleProducer = MagicMock()
@@ -1877,8 +1944,9 @@ class Test_FlatSessionManager___init__(TestCase):
         self.assertEqual(connection.producer, session._message_producer)
         self.assertEqual(session, connection._sessions["session1"])
         self.assertEqual([
-            {"id": 1, "method": "Network.enable", "params": {}, "sessionId": "session1"},
-            {"id": 2, "method": "Page.enable", "params": {}, "sessionId": "session1"},
+            {"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"},
+            {"id": 2, "method": "Network.enable", "params": {}, "sessionId": "session1"},
+            {"id": 3, "method": "Page.enable", "params": {}, "sessionId": "session1"},
         ], _sent_messages(connection))
 
 
@@ -1888,12 +1956,13 @@ class Test_FlatSessionManager_execute_async(TestCase):
     def test(self, _producerClass):
         connection = _BrowserConnection("ws://localhost/browser", 5)
         session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+        connection._send_queue.clear()
 
         resultId = session.execute_async("Network", "setBlockedURLs", {"urls": ["*.png"]})
 
-        self.assertEqual(1, resultId)
+        self.assertEqual(2, resultId)
         self.assertEqual(
-            [{"id": 1, "method": "Network.setBlockedURLs", "params": {"urls": ["*.png"]}, "sessionId": "session1"}],
+            [{"id": 2, "method": "Network.setBlockedURLs", "params": {"urls": ["*.png"]}, "sessionId": "session1"}],
             _sent_messages(connection),
         )
 
@@ -1913,6 +1982,7 @@ class Test_FlatSessionManager_close(TestCase):
     def test(self, _producerClass):
         connection = _BrowserConnection("ws://localhost/browser", 5)
         session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+        connection._send_queue.clear()
 
         session.close()
         session.close()
@@ -1922,6 +1992,17 @@ class Test_FlatSessionManager_close(TestCase):
             [{"id": 1, "method": "Target.detachFromTarget", "params": {"sessionId": "session1"}}],
             _sent_messages(connection),
         )
+
+    def test_already_detached(self, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+        connection._send_queue.clear()
+        session.on_detached("Target new-tab was detached")
+
+        session.close()
+
+        self.assertNotIn("session1", connection._sessions)
+        self.assertEqual([], _sent_messages(connection))
 
 
 @patch.object(_BrowserConnection, "attach_to_target")
@@ -1942,6 +2023,7 @@ class Test_FlatSessionManager__check_message_producer(TestCase):
         producerClass.side_effect = [oldProducer, newProducer]
         connection = _BrowserConnection("ws://localhost/browser", 5)
         session = _FlatSessionManager(connection, "new-tab", "session1", 5, domains={"Network": {}})
+        connection.unregister("session1")
         connection.reconnect(oldProducer)
         connection._send_queue.clear()
         attachToTarget.return_value = "session2"
@@ -1952,10 +2034,33 @@ class Test_FlatSessionManager__check_message_producer(TestCase):
         self.assertEqual("session2", session.session_id)
         self.assertEqual(newProducer, session._message_producer)
         self.assertEqual({"session2": session}, connection._sessions)
-        self.assertEqual(
-            [{"id": 2, "method": "Network.enable", "params": {}, "sessionId": "session2"}],
-            _sent_messages(connection),
-        )
+        self.assertEqual([
+            {"id": 3, "method": "Inspector.enable", "params": {}, "sessionId": "session2"},
+            {"id": 4, "method": "Network.enable", "params": {}, "sessionId": "session2"},
+        ], _sent_messages(connection))
+
+    def test_detached(self, _producerClass, attachToTarget):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+        session.on_detached("Target new-tab was detached")
+
+        with self.assertRaisesRegex(TargetNotAttachedError, "Target new-tab was detached"):
+            session._check_message_producer()
+
+        attachToTarget.assert_not_called()
+
+    def test_reattach_fails(self, producerClass, attachToTarget):
+        oldProducer, newProducer = MagicMock(), MagicMock()
+        producerClass.side_effect = [oldProducer, newProducer]
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(connection, "new-tab", "session1", 5)
+        oldProducer.health_check.side_effect = WebSocketConnectionClosedException()
+        attachToTarget.side_effect = ResourceNotFoundError("No target with given id found")
+
+        with self.assertRaisesRegex(TargetNotAttachedError, "Failed to attach target new-tab again"):
+            session._check_message_producer()
+
+        self.assertEqual({}, connection._sessions)
 
     def test_unhealthy(self, producerClass, attachToTarget):
         oldProducer, newProducer = MagicMock(), MagicMock()
@@ -1968,6 +2073,7 @@ class Test_FlatSessionManager__check_message_producer(TestCase):
         session._check_message_producer()
 
         oldProducer.close.assert_called_once_with()
+        attachToTarget.assert_called_once_with("new-tab")
         self.assertEqual(newProducer, connection.producer)
         self.assertEqual(newProducer, session._message_producer)
         self.assertEqual("session2", session.session_id)
@@ -2019,12 +2125,13 @@ class Test_TargetsManager_wait_for_new_target(TestCase):
         self.assertEqual("opener", target.info["openerId"])
         self.assertIs(target, manager._targets["new-tab"])
         self.assertEqual([
-            {"id": 1, "method": "Network.enable", "params": {}, "sessionId": "session1"},
+            {"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"},
+            {"id": 2, "method": "Network.enable", "params": {}, "sessionId": "session1"},
             {
-                "id": 2, "method": "Network.setExtraHTTPHeaders",
+                "id": 3, "method": "Network.setExtraHTTPHeaders",
                 "params": {"headers": {"X-Test": "configured"}}, "sessionId": "session1",
             },
-            {"id": 3, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
+            {"id": 4, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
         ], _sent_messages(connection))
 
     @patch.object(_BrowserConnection, "wait_for_paused_target", side_effect=TimeoutError("No new target"))
@@ -2048,6 +2155,7 @@ class Test_TargetsManager_wait_for_new_target(TestCase):
         self.assertEqual({}, manager._targets)
         self.assertEqual({}, connection._sessions)
         self.assertEqual([
+            {"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"},
             {"id": 1, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
             {"id": 2, "method": "Target.detachFromTarget", "params": {"sessionId": "session1"}},
         ], _sent_messages(connection))

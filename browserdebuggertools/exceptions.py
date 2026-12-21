@@ -21,6 +21,10 @@ class TargetNotAttachedError(DevToolsException):
     pass
 
 
+class TargetCrashedError(DevToolsException):
+    pass
+
+
 class DevToolsTimeoutException(DevToolsException):
     pass
 
