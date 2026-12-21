@@ -1195,8 +1195,27 @@ class Test_TargetsManager_targets:
         assert [targetID for targetID in targets.keys()] == ["1", "2", "3", "4", "5"]
 
 
-@patch(MODULE_PATH + "requests")
+@patch.object(TargetsManager, "browser_connection", new_callable=PropertyMock)
 class Test_TargetsManager__get_targets(unittest.TestCase):
+
+    def test(self, browserConnection):
+        browserConnection.return_value.execute.return_value = {"targetInfos": [
+            {"targetId": "1", "type": "page", "url": "about:blank"},
+            {"targetId": "2", "type": "service_worker", "url": "chrome-extension://a/service.js"},
+        ]}
+        targetsManager = TargetsManager(10, 9222)
+
+        targets = targetsManager._get_targets()
+
+        browserConnection.return_value.execute.assert_called_once_with("Target", "getTargets")
+        self.assertEqual([
+            {"id": "1", "targetId": "1", "type": "page", "url": "about:blank"},
+            {"id": "2", "targetId": "2", "type": "service_worker", "url": "chrome-extension://a/service.js"},
+        ], targets)
+
+
+@patch(MODULE_PATH + "requests")
+class Test_TargetsManager__get_json_targets(unittest.TestCase):
 
     def setUp(self):
         self._targetsManager = TargetsManager(10, 9222)
@@ -1216,72 +1235,41 @@ class Test_TargetsManager__get_targets(unittest.TestCase):
         requests.get.return_value.json.return_value = expected
 
         self.assertEqual(
-            expected, self._targetsManager._get_targets()
+            expected, self._targetsManager._get_json_targets()
         )
 
     def test_not_ok_response(self, requests):
         requests.get.return_value.ok = False
 
         with self.assertRaises(DevToolsException):
-            self._targetsManager._get_targets()
+            self._targetsManager._get_json_targets()
 
 
-class Test_TargetsManager__create_tab:
+@patch.object(TargetsManager, "refresh_targets")
+@patch.object(TargetsManager, "browser_connection", new_callable=PropertyMock)
+class Test_TargetsManager_create_tab(unittest.TestCase):
 
-    _info = {
-        "id": "6", "type": "page", "webSocketDebuggerUrl": "ws://localhost:9222/devtools/page/6"
-    }
+    def test(self, browserConnection, refreshTargets):
+        browserConnection.return_value.execute.return_value = {"targetId": "6"}
+        targetsManager = TargetsManager(10, 9222)
+        tab = MagicMock()
+        refreshTargets.side_effect = lambda: targetsManager._targets.update({"6": tab})
 
-    @pytest.fixture
-    def _targets_manager(self, targets_manager):
-        patch.object(targets_manager, "refresh_targets").start()
-        patched__create_tab = patch.object(targets_manager, "_create_tab").start()
+        result = targetsManager.create_tab()
 
-        def _create_tab():
-            targets_manager._targets["6"] = _TestTarget(self._info, 10)
-            return self._info
-
-        patched__create_tab.side_effect = _create_tab
-        return targets_manager
-
-    def test(self, _targets_manager):
-        tab = _targets_manager.create_tab()
-
-        assert self._info == tab.info
-        assert self._info == _targets_manager._targets["6"].info
-
-
-@patch(MODULE_PATH + "requests")
-class Test_TargetsManager__create_tab(unittest.TestCase):
-
-    def setUp(self):
-        self._targets_manager = TargetsManager(10, 9222)
-
-    def test_ok(self, requests):
-        expected = {
-            "type": "page",
-            "webSocketDebuggerUrl": "ws://localhost:1234/devtools/page/test"
-        }
-        requests.put.return_value.ok = True
-        requests.put.return_value.json.return_value = expected
-
-        self.assertEqual(
-            expected, self._targets_manager._create_tab()
+        browserConnection.return_value.execute.assert_called_once_with(
+            "Target", "createTarget", {"url": "about:blank"}
         )
-
-    def test_not_ok_response(self, requests):
-        requests.put.return_value.ok = False
-
-        with self.assertRaises(DevToolsException):
-            self._targets_manager._create_tab()
+        refreshTargets.assert_called_once_with()
+        self.assertEqual(tab, result)
 
 
 class Test_TargetsManager_get_service_worker(unittest.TestCase):
 
     def setUp(self):
         self._targets_manager = TargetsManager(10, 9222)
-        self._targets_manager._get_targets = MagicMock()
-        self._targets_manager._get_targets.return_value = [
+        self._targets_manager._get_json_targets = MagicMock()
+        self._targets_manager._get_json_targets.return_value = [
             {
                 "description": "",
                 "devtoolsFrontendUrl":

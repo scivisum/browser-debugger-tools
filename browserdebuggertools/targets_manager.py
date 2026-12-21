@@ -1118,7 +1118,7 @@ class TargetsManager:
                     try:
                         target.attach()
                     except ResourceNotFoundError:
-                        # A page may close between /json listing it and attaching to it.
+                        # A page may close between listing it and attaching to it.
                         if any(info["id"] == targetInfo["id"] for info in self._get_targets()):
                             raise
                         expected_ids.remove(targetInfo["id"])
@@ -1138,29 +1138,26 @@ class TargetsManager:
     def targets(self):
         return self._targets
 
-    @_unwrap_json_response
     def _get_targets(self):
+        target_infos = self.browser_connection.execute("Target", "getTargets")["targetInfos"]
+        return [dict(info, id=info["targetId"]) for info in target_infos]
+
+    @_unwrap_json_response
+    def _get_json_targets(self):
         # noinspection HttpUrlsUsage
         return requests.get(
             f"http://{self._host}:{self._port}/json", timeout=self._connection_timeout
         )
 
     def create_tab(self):
-        target_id = self._create_tab()["id"]
+        target_id = self.browser_connection.execute("Target", "createTarget", {"url": "about:blank"})["targetId"]
         self.refresh_targets()
         return self._targets[target_id]
-
-    @_unwrap_json_response
-    def _create_tab(self):
-        # noinspection HttpUrlsUsage
-        return requests.put(
-            f"http://{self._host}:{self._port}/json/new", timeout=self._connection_timeout
-        )
 
     def get_service_worker(self, service_script_name):
 
         def find_target_info():
-            for target in self._get_targets():
+            for target in self._get_json_targets():
                 if (
                     target["type"] == "service_worker"
                     and target["url"].endswith(service_script_name)
