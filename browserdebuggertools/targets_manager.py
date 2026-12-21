@@ -554,31 +554,37 @@ class _SessionManager:
 
 
 class _BrowserConnection:
-    """ A browser level websocket that multiplexes flat sessions for auto attached targets.
+    """ A browser level websocket that multiplexes flat sessions for every attached target.
 
-        New page targets can be paused before they send any requests, so they can be configured
-        (e.g. blocked urls, auth, headers) and observed from their very first request.
+        New page targets are auto attached and paused before they send any requests, so they can be
+        configured (e.g. blocked urls, auth, headers) and observed from their very first request.
+
+    :param on_new_page: Called on the messaging thread with the Target.attachedToTarget params of each new,
+        paused page target. The target is resumed once it returns, or detached if it raises. The target won't
+        respond to page level commands until it's resumed, so it must not wait for their results.
+        Without it, new page targets are resumed and detached straight away.
     """
 
     _AUTO_ATTACH_PARAMS = {
         "autoAttach": True,
-        "flatten": True
+        "waitForDebuggerOnStart": True,
+        "flatten": True,
+        "filter": [{"type": "page"}]
     }
     MAX_RETRY_THREADS = 3
     RETRY_COUNT_TIMEOUT = 300  # Seconds
 
-    def __init__(self, ws_url, timeout):
+    def __init__(self, ws_url, timeout, on_new_page: Optional[Callable[[dict], None]] = None):
         self.ws_url = ws_url
         self.timeout = timeout
+        self._on_new_page = on_new_page
         self._send_queue = collections.deque()
         self._sessions: Dict[str, "_SessionManager"] = {}
         self._results = {}
         self._awaited_result_ids = set()
         self._command_ids = itertools.count(1)
         self._lock = RLock()
-        self._capturing = False
         self._attaching_target_ids = set()
-        self._paused_targets = collections.deque()
         self._last_not_ok = None
         self._not_ok_count = 0
         self.producer: Optional[_WSMessageProducer] = None
@@ -592,6 +598,8 @@ class _BrowserConnection:
             self.ws_url, self._send_queue, self._process_message
         )
         self.producer.start()
+        # Auto attach is per connection, so it's enabled again whenever the websocket is replaced.
+        self.send_async("Target", "setAutoAttach", self._AUTO_ATTACH_PARAMS)
 
     def _increment_not_ok(self):
         now = time.time()
@@ -624,15 +632,9 @@ class _BrowserConnection:
                 self._increment_not_ok()
                 old_producer.close()
                 self._connect()
-                self._paused_targets.clear()
                 # Sessions stay registered under their old id until they are attached again,
                 # so they still receive anything sent for them before the websocket closed.
                 sessions = list(self._sessions.values())
-                if self._capturing:
-                    self.send_async(
-                        "Target", "setAutoAttach",
-                        {**self._AUTO_ATTACH_PARAMS, "waitForDebuggerOnStart": True}
-                    )
             try:
                 for session in sessions:
                     session.reattach(blocking=False)
@@ -737,48 +739,6 @@ class _BrowserConnection:
             with self._lock:
                 self._attaching_target_ids.discard(target_id)
 
-    def start_capturing(self):
-        """ Pauses new page targets until they are taken with wait_for_paused_target() """
-        with self._lock:
-            self._capturing = True
-        self._release_paused_targets()
-        self.execute(
-            "Target", "setAutoAttach",
-            {**self._AUTO_ATTACH_PARAMS, "waitForDebuggerOnStart": True}
-        )
-
-    def stop_capturing(self):
-        """ Stops pausing new targets and resumes any that were not taken.
-
-            Auto attach is left enabled because disabling it would detach every auto attached session,
-            new targets are instead detached as soon as they're attached.
-        """
-        with self._lock:
-            self._capturing = False
-        try:
-            self.execute(
-                "Target", "setAutoAttach",
-                {**self._AUTO_ATTACH_PARAMS, "waitForDebuggerOnStart": False}
-            )
-        finally:
-            self._release_paused_targets()
-
-    def wait_for_paused_target(self, timeout) -> dict:
-        """ :return: The params of the Target.attachedToTarget event for the paused target """
-        timer = _Timer(timeout)
-        while True:
-            if self._paused_targets:
-                return self._paused_targets.popleft()
-            if timer.timed_out:
-                raise TimeoutError("Timed out waiting for a new target")
-            self.check()
-            self.producer.poll_signal.set()
-            time.sleep(0.01)
-
-    def _release_paused_targets(self):
-        while self._paused_targets:
-            self._release(self._paused_targets.popleft())
-
     def _release(self, attached_params):
         session_id = attached_params["sessionId"]
         if attached_params["waitingForDebugger"]:
@@ -810,15 +770,27 @@ class _BrowserConnection:
     def _on_attached_to_target(self, params):
         target_info = params["targetInfo"]
         with self._lock:
-            if (
-                params["sessionId"] in self._sessions
-                or target_info["targetId"] in self._attaching_target_ids
-            ):
+            if params["sessionId"] in self._sessions:
                 return
-            if params["waitingForDebugger"] and self._capturing and target_info["type"] == "page":
-                self._paused_targets.append(params)
-                return
-        self._release(params)
+            being_attached = target_info["targetId"] in self._attaching_target_ids
+        if not params["waitingForDebugger"]:
+            # Either our own attachToTarget, or auto attach reporting a target that already existed.
+            if not being_attached:
+                self._release(params)
+            return
+        if being_attached or target_info["type"] != "page" or not self._on_new_page:
+            self._release(params)
+            return
+        try:
+            self._on_new_page(params)
+        except Exception:
+            logging.exception(f"Failed to set up new target {target_info['targetId']}")
+            self._release(params)
+            return
+        self.send_async(
+            "Runtime", "runIfWaitingForDebugger",
+            session_id=params["sessionId"]
+        )
 
     def _on_detached_from_target(self, params):
         session_id = params["sessionId"]
@@ -924,12 +896,19 @@ class TargetsManager:
         connection_timeout: int,
         port: int,
         host: str = "localhost",
-        domains: Optional[dict] = None
+        domains: Optional[dict] = None,
+        configure_new_target: Optional[Callable[["_Target"], None]] = None
     ):
         """
         :param domains: The default domains to enable for any attached target
+        :param configure_new_target: Called with each new page target, e.g. a popup, while it's paused before
+            it sends any requests. It's called on the messaging thread, and the target won't respond to page
+            level commands until it's resumed, so it must not wait for their results,
+            use target.wsm.execute_async() instead.
         """
         self._targets: dict[str, _Target] = {}
+        self._targets_lock = RLock()
+        self._configure_new_target = configure_new_target
         self._domains = domains or {}
         self._host = host
         self._port = port
@@ -965,7 +944,7 @@ class TargetsManager:
 
     def get_all_events(self, *args, **kwargs):
         events = []
-        for target in self._targets.values():
+        for target in list(self._targets.values()):
             try:
                 events.extend(target.wsm.get_events(*args, **kwargs))
             except DomainNotEnabledError:
@@ -994,7 +973,7 @@ class TargetsManager:
         if self._browser_connection is None:
             version = self._get_browser_version()
             self._browser_connection = _BrowserConnection(
-                version["webSocketDebuggerUrl"], self._connection_timeout
+                version["webSocketDebuggerUrl"], self._connection_timeout, on_new_page=self._on_new_page
             )
         return self._browser_connection
 
@@ -1003,31 +982,10 @@ class TargetsManager:
             self._browser_connection.close()
             self._browser_connection = None
 
-    @contextlib.contextmanager
-    def auto_attach_new_targets(self):
-        """ Pauses page targets created within this context before they send any requests,
-            so they can be taken and configured with wait_for_new_target().
-            Paused targets that are not taken are resumed on exit.
+    def _on_new_page(self, attached_params: dict):
+        """ Adopts a new page target that was auto attached and paused, and configures it before it's resumed.
         """
-        self.browser_connection.start_capturing()
-        try:
-            yield
-        finally:
-            self.browser_connection.stop_capturing()
-
-    def wait_for_new_target(self, timeout=5, configure: Optional[Callable[[_Target], None]] = None) -> _Target:
-        """ Waits for a page target to be created within auto_attach_new_targets(), attaches to it,
-            and resumes it once configured.
-
-        :param timeout: Maximum time to wait for a new target, in seconds.
-        :param configure: Called with the attached target before it is resumed. The target won't respond
-            to page level commands until it's resumed, so configure must not wait for their results,
-            use target.wsm.execute_async() instead.
-        :return: The attached target, which is now one of the managed targets.
-        :raises TimeoutError: If no new target is created in time.
-        """
-        attached = self.browser_connection.wait_for_paused_target(timeout)
-        target_info = attached["targetInfo"]
+        target_info = attached_params["targetInfo"]
         target = _Target(
             {
                 "id": target_info["targetId"],
@@ -1036,30 +994,45 @@ class TargetsManager:
                 "openerId": target_info.get("openerId"),
             },
             self._connection_timeout,
-            self.browser_connection,
-            attached["sessionId"],
+            self._browser_connection,
+            attached_params["sessionId"],
             domains=self._domains,
         )
-        try:
-            target.attach()
-            if configure:
-                configure(target)
-        except BaseException:
-            self.browser_connection.send_async(
-                "Runtime", "runIfWaitingForDebugger",
-                session_id=attached["sessionId"]
-            )
-            if target.wsm:
-                target.detach()
-            else:
-                self.browser_connection.send_async(
-                    "Target", "detachFromTarget",
-                    {"sessionId": attached["sessionId"]}
-                )
-            raise
-        target.wsm.execute_async("Runtime", "runIfWaitingForDebugger")
-        self._targets[target.id] = target
-        return target
+        with self._targets_lock:
+            if target.id in self._targets:
+                raise DevToolsException(f"Target {target.id} is already attached")
+            try:
+                target.attach()
+                if self._configure_new_target:
+                    self._configure_new_target(target)
+            except BaseException:
+                if target.wsm:
+                    # The browser connection detaches the session.
+                    self._browser_connection.unregister(target.wsm.session_id)
+                raise
+            self._targets[target.id] = target
+
+    def wait_for_new_target(self, previous_target_ids, timeout=5) -> _Target:
+        """ Waits for a page target that isn't one of the given targets to be attached.
+
+            New page targets are attached as soon as they're created, so take the previous target ids
+            before doing whatever opens the new target.
+
+        :param previous_target_ids: The ids of the targets that existed before.
+        :param timeout: Maximum time to wait for a new target, in seconds.
+        :raises TimeoutError: If no new target is attached in time.
+        """
+        previous_target_ids = set(previous_target_ids)
+        timer = _Timer(timeout)
+        while True:
+            with self._targets_lock:
+                for target_id, target in self._targets.items():
+                    if target_id not in previous_target_ids and target.type == "page":
+                        return target
+            if timer.timed_out:
+                raise TimeoutError("Timed out waiting for a new target")
+            self.browser_connection.check()
+            time.sleep(0.01)
 
     @_unwrap_json_response
     def _get_browser_version(self):
@@ -1089,22 +1062,27 @@ class TargetsManager:
 
     def detach_all(self):
         try:
-            for target in self._targets.values():
+            for target in list(self._targets.values()):
                 target.detach()
         finally:
             self._close_browser_connection()
 
     def detach_pages(self):
-        for target in self._targets.values():
+        with self._targets_lock:
+            targets = list(self._targets.values())
+            self._targets.clear()
+        for target in targets:
             target.detach()
-        self._targets.clear()
         self.current_target_id = None
 
     def reset(self):
-        for target in self._targets.values():
+        for target in list(self._targets.values()):
             target.reset()
 
     def refresh_targets(self):
+        # Targets auto attached after listing them aren't in the list, but they haven't gone.
+        with self._targets_lock:
+            previous_ids = set(self._targets)
         expected = self._get_targets()
         expected_ids = []
         # For each target we just fetched
@@ -1127,15 +1105,20 @@ class TargetsManager:
                             raise
                         expected_ids.remove(targetInfo["id"])
                         continue
-                    self._targets[targetInfo["id"]] = target
+                    with self._targets_lock:
+                        adopted = self._targets.setdefault(targetInfo["id"], target)
+                    if adopted is not target:
+                        # Auto attach adopted it in the meantime.
+                        target.detach()
                 else:
                     self._targets[targetInfo["id"]].info = targetInfo
 
         # detach and remove any target that does not exist anymore.
-        for target_id, target in list(self._targets.items()):
-            if target_id not in expected_ids:
-                target.detach()
-                del self._targets[target_id]
+        with self._targets_lock:
+            gone_ids = (previous_ids & set(self._targets)) - set(expected_ids)
+            gone = [self._targets.pop(target_id) for target_id in gone_ids]
+        for target in gone:
+            target.detach()
         return self._targets
 
     @property

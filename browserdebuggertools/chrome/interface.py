@@ -1,11 +1,11 @@
 import contextlib
 import logging
 from base64 import b64decode, b64encode
-from typing import Optional
+from typing import Callable, Optional
 
 from browserdebuggertools import models
 from browserdebuggertools.exceptions import TargetNotFoundError, JavascriptError
-from browserdebuggertools.targets_manager import TargetsManager
+from browserdebuggertools.targets_manager import TargetsManager, _Target
 
 logging.basicConfig(format='%(levelname)s:%(message)s')
 
@@ -27,7 +27,8 @@ class ChromeInterface:
         host: str = "localhost",
         timeout: int = 30,
         domains: Optional[dict] = None,
-        attach: bool = True
+        attach: bool = True,
+        configure_new_target: Optional[Callable[[_Target], None]] = None
     ):
         """ Initialises the interface starting the websocket connection and enabling
             a series of domains.
@@ -39,9 +40,13 @@ class ChromeInterface:
             is a dictionary of the arguments passed with the domain upon enabling.
         :param attach: If set to true, the interface will attach to the first page target found.
             If there are no  page targets, a new tab will be created.
+        :param configure_new_target: Called with each new page target, e.g. a popup, before it sends any
+            requests. It must only send commands asynchronously, via target.wsm.execute_async().
         """
         self._timeout = timeout
-        self._targets_manager = TargetsManager(timeout, port, host=host, domains=domains)
+        self._targets_manager = TargetsManager(
+            timeout, port, host=host, domains=domains, configure_new_target=configure_new_target
+        )
         if attach:
             self.switch_target()
 
@@ -129,22 +134,16 @@ class ChromeInterface:
     def execute_on_browser(self, domain, method, params=None):
         return self._targets_manager.execute_on_browser(domain, method, params=params)
 
-    def auto_attach_new_targets(self):
-        """ A context manager in which new page targets are paused before sending any requests,
-            so they can be configured with wait_for_new_target() from their very first request.
-        """
-        return self._targets_manager.auto_attach_new_targets()
+    def wait_for_new_target(self, previous_target_ids, timeout=5):
+        """ Waits for a new page target, e.g. a popup, to be attached.
+            New page targets are attached and configured as soon as they're created.
 
-    def wait_for_new_target(self, timeout=5, configure=None):
-        """ Attaches to a page target created within auto_attach_new_targets() and resumes it.
-
+        :param previous_target_ids: The ids of the targets that existed before the new target was opened.
         :param timeout: Maximum time to wait for a new target, in seconds.
-        :param configure: Called with the paused target before it is resumed.
-            It must only send commands asynchronously, via target.wsm.execute_async().
         :return: The new target, it is not switched to.
-        :raises TimeoutError: If no new target is created in time.
+        :raises TimeoutError: If no new target is attached in time.
         """
-        return self._targets_manager.wait_for_new_target(timeout=timeout, configure=configure)
+        return self._targets_manager.wait_for_new_target(previous_target_ids, timeout=timeout)
 
     def detach_pages(self):
         """ Drop page connections without disconnecting the browser-level session. """
