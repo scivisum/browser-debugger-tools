@@ -430,8 +430,8 @@ class _SessionManager:
             for domain in self._events:
                 self._events[domain] = []
 
+            # The result ids aren't reset, a late result for an earlier command could be mistaken for a new one
             self._results = {}
-            self._next_result_id = 0
 
     def _wait_for_result(self, result_id):
         """ Waits for a result to complete within the timeout duration then returns it.
@@ -663,10 +663,16 @@ class _BrowserConnection:
             logging.exception(f"Failed to set up new target {target_info['targetId']}")
             self._release(params)
             return
-        self.send_async(
-            "Runtime", "runIfWaitingForDebugger",
-            session_id=params["sessionId"]
-        )
+        with self._lock:
+            session = self._sessions.get(params["sessionId"])
+        if session:
+            # The session numbers its own commands, sending it with the connection's id could collide with them
+            session.execute_async("Runtime", "runIfWaitingForDebugger")
+        else:
+            self.send_async(
+                "Runtime", "runIfWaitingForDebugger",
+                session_id=params["sessionId"]
+            )
 
     def _on_detached_from_target(self, params):
         session_id = params["sessionId"]

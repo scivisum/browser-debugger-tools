@@ -639,7 +639,7 @@ class Test_SessionManager_reset(SessionManagerTest):
         for key, value in self.session_manager._events.items():
             self.assertEqual([], value)
         self.assertFalse(self.session_manager._results)
-        self.assertEqual(0, self.session_manager._next_result_id)
+        self.assertEqual(2, self.session_manager._next_result_id)
 
 
 @patch(MODULE_PATH + "_SessionManager.execute")
@@ -1732,6 +1732,16 @@ class Test_BrowserConnection__on_attached_to_target(TestCase):
         onNewPage.assert_called_once_with(params)
         self.assertEqual([_RESUME_MESSAGE], _sent_messages(connection))
 
+    def test_new_page_resumed_by_its_session(self, _producerClass):
+        session = MagicMock()
+        connection = _new_connection("ws://localhost/browser", 5)
+        connection._on_new_page = lambda params: connection.register(params["sessionId"], session)
+
+        connection._on_attached_to_target(_attached_params())
+
+        session.execute_async.assert_called_once_with("Runtime", "runIfWaitingForDebugger")
+        self.assertEqual([], _sent_messages(connection))
+
     @patch(MODULE_PATH + "logging")
     def test_new_page_handler_fails(self, _logging, _producerClass):
         onNewPage = MagicMock(side_effect=DevToolsException("failed"))
@@ -2033,7 +2043,7 @@ class Test_TargetsManager__on_new_page(TestCase):
         configure.assert_called_once_with(manager._targets["new-tab"])
         self.assertEqual([
             {"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"},
-            {"id": 1, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
+            {"id": 2, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
         ], _sent_messages(connection))
 
 
