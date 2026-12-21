@@ -188,12 +188,22 @@ class _Timer:
 class _Target:
     """
     A target is a tab or window that is open in the browser. It has a unique ID and a URL.
+    It's attached through a flat session on the browser websocket.
+
     :param info: <dict> The target info returned by the Chrome DevTools API
+    :param connection: The browser connection to attach the target through.
+    :param session_id: The id of a session already attached to the target, e.g. by auto attach,
+        otherwise a new session is attached.
     """
 
-    def __init__(self, info: dict, timeout, domains=None):
+    def __init__(
+            self, info: dict, timeout, connection: Optional["_BrowserConnection"],
+            session_id: Optional[str] = None, domains=None
+    ):
         self.info = info
         self._timeout = timeout
+        self._connection = connection
+        self._session_id = session_id
         self._domains = domains or {}
         self.wsm: Optional[_WSSessionManager] = None
         self.dom_manager: Optional[_DOMManager] = None
@@ -216,36 +226,30 @@ class _Target:
         self.dom_manager.reset()
 
     def attach(self):
-        self.wsm = _WSSessionManager(
-            self.info["webSocketDebuggerUrl"], self._timeout, domains=self._domains)
-        self.dom_manager = _DOMManager(self.wsm)
-
-    def detach(self):
-        self.wsm.close()
-
-
-class _FlatTarget(_Target):
-    """ A target attached through a flat session on the browser websocket,
-    rather than its own websocket. """
-
-    def __init__(
-            self, info: dict, timeout, connection: "_BrowserConnection", session_id: str, domains=None
-    ):
-        super().__init__(info, timeout, domains=domains)
-        self._connection = connection
-        self._session_id = session_id
-
-    def attach(self):
+        # A session supplied by auto attach may be paused, so it can't wait for its domains to be enabled.
+        may_be_paused = self._session_id is not None
+        if not may_be_paused:
+            self._session_id = self._connection.attach_to_target(self.id)
         self.wsm = _FlatSessionManager(
-            self._connection, self.id, self._session_id, self._timeout, domains=self._domains
+            self._connection, self.id, self._session_id, self._timeout, domains=self._domains,
+            wait_for_domains=not may_be_paused
         )
         self.dom_manager = _DOMManager(self.wsm)
 
+    def detach(self):
+        if self.wsm:
+            self.wsm.close()
+
 
 class ServiceWorkerTarget(_Target):
+    """ A service worker target, attached through its own websocket. """
 
     def __init__(self, info: dict, timeout):
-        super().__init__(info, timeout)
+        super().__init__(info, timeout, None)
+
+    def attach(self):
+        self.wsm = _WSSessionManager(self.info["webSocketDebuggerUrl"], self._timeout)
+        self.dom_manager = _DOMManager(self.wsm)
 
 
 class EventHandlers(NamedTuple):
@@ -745,17 +749,19 @@ class _BrowserConnection:
 class _FlatSessionManager(_WSSessionManager):
     """ A session manager for a target attached via a flat session on a _BrowserConnection.
 
-        Domains are enabled without waiting for results, because a target paused on start
-        won't respond to renderer commands until it is resumed.
+        :param wait_for_domains: Whether to wait for the domains to be enabled. A target paused on start
+            won't respond to renderer commands until it is resumed, so then they're enabled without waiting.
     """
 
     def __init__(
-        self, connection: _BrowserConnection, target_id, session_id, timeout, domains=None
+        self, connection: _BrowserConnection, target_id, session_id, timeout, domains=None,
+        wait_for_domains=False
     ):
         self._connection = connection
         self.target_id = target_id
         self.session_id = session_id
         self._closed = False
+        self._wait_for_domains = wait_for_domains
         super().__init__(connection.ws_url, timeout, domains=domains)
 
     def _check_message_producer(self):
@@ -785,6 +791,8 @@ class _FlatSessionManager(_WSSessionManager):
             except DevToolsException as e:
                 self.on_detached(f"Failed to attach target {self.target_id} again: {e!r}")
                 return
+            # Don't wait, so a failure doesn't stop the other sessions being attached again.
+            self._wait_for_domains = False
             self._setup_ws_session()
 
     def _setup_ws_session(self):
@@ -794,7 +802,10 @@ class _FlatSessionManager(_WSSessionManager):
         self.execute_async("Inspector", "enable")
         for domain, params in self._domains.items():
             if domain != "Fetch":
-                self.execute_async(domain, "enable", params)
+                if self._wait_for_domains:
+                    self.enable_domain(domain, params)
+                else:
+                    self.execute_async(domain, "enable", params)
 
     def _send(self, data):
         self._check_message_producer()
@@ -1013,7 +1024,7 @@ class TargetsManager:
         """
         attached = self.browser_connection.wait_for_paused_target(timeout)
         target_info = attached["targetInfo"]
-        target = _FlatTarget(
+        target = _Target(
             {
                 "id": target_info["targetId"],
                 "type": target_info["type"],
@@ -1101,17 +1112,14 @@ class TargetsManager:
             # enable it, we get an exception.
             if targetInfo["type"] == "page":
                 if targetInfo["id"] not in self._targets:
-                    target = _Target(targetInfo, self._connection_timeout, domains=self._domains)
+                    target = _Target(
+                        targetInfo, self._connection_timeout, self.browser_connection, domains=self._domains
+                    )
                     try:
                         target.attach()
-                    except websocket.WebSocketBadStatusException as error:
-                        # A page may close between /json listing it and its WebSocket handshake.
-                        targetMissing = (
-                            error.status_code == 500
-                            and f"No such target id: {targetInfo['id']}" in str(error.resp_body)
-                            and all(info["id"] != targetInfo["id"] for info in self._get_targets())
-                        )
-                        if not targetMissing:
+                    except ResourceNotFoundError:
+                        # A page may close between /json listing it and attaching to it.
+                        if any(info["id"] == targetInfo["id"] for info in self._get_targets()):
                             raise
                         expected_ids.remove(targetInfo["id"])
                         continue

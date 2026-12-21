@@ -23,7 +23,7 @@ from browserdebuggertools.exceptions import (
 )
 from browserdebuggertools.targets_manager import (
     _WSSessionManager, _WSMessageProducer, TargetsManager, _Target, _DOMManager, _BrowserConnection,
-    _FlatSessionManager, _FlatTarget
+    _FlatSessionManager, ServiceWorkerTarget
 )
 
 MODULE_PATH = "browserdebuggertools.targets_manager."
@@ -92,7 +92,7 @@ def target(target_info):
     class TargetFactory:
         @staticmethod
         def get():
-            return _TestTarget(target_info.get(), 10, domains={"Network": {}, "Page": {}})
+            return _TestTarget(target_info.get(), 10, MagicMock(), domains={"Network": {}, "Page": {}})
 
     return TargetFactory()
 
@@ -104,6 +104,7 @@ def targets_manager(target, target_info):
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
+            self._browser_connection = MagicMock()
             self._targets: Dict[str, _TestTarget] = {}
             while len(self._targets) < 5:
                 t = target.get()
@@ -825,14 +826,8 @@ class Test_WSMessageProducer_ws_io:
 class Test_Target(unittest.TestCase):
 
     def setUp(self):
-        self.target = _Target(
-            {
-                "id": 4,
-                "type": "Page",
-                "webSocketDebuggerUrl": "ws://localhost:9222/devtools/page/1"
-            },
-            10, domains={"Page": {}}
-        )
+        self.connection = MagicMock()
+        self.target = _Target({"id": 4, "type": "Page"}, 10, self.connection, domains={"Page": {}})
 
     def test_id(self):
         self.assertEqual(4, self.target.id)
@@ -840,40 +835,67 @@ class Test_Target(unittest.TestCase):
     def test_type(self):
         self.assertEqual("Page", self.target.type)
 
-    @patch(MODULE_PATH + "_WSSessionManager")
-    def test_attach(self, _WSSessionManager):
+    @patch(MODULE_PATH + "_FlatSessionManager")
+    def test_attach(self, _FlatSessionManager):
         self.target.attach()
 
-        _WSSessionManager.assert_called_once_with(
-            "ws://localhost:9222/devtools/page/1", 10, domains={"Page": {}}
+        self.connection.attach_to_target.assert_called_once_with(4)
+        _FlatSessionManager.assert_called_once_with(
+            self.connection, 4, self.connection.attach_to_target.return_value, 10, domains={"Page": {}},
+            wait_for_domains=True
         )
-        self.assertEqual(
-            _WSSessionManager.return_value,
-            self.target.dom_manager._socket_handler
+        self.assertEqual(_FlatSessionManager.return_value, self.target.wsm)
+        self.assertEqual(_FlatSessionManager.return_value, self.target.dom_manager._socket_handler)
+
+    @patch(MODULE_PATH + "_FlatSessionManager")
+    def test_attach_session(self, _FlatSessionManager):
+        target = _Target({"id": 4, "type": "page"}, 10, self.connection, session_id="session", domains={"Page": {}})
+
+        target.attach()
+
+        self.connection.attach_to_target.assert_not_called()
+        _FlatSessionManager.assert_called_once_with(
+            self.connection, 4, "session", 10, domains={"Page": {}}, wait_for_domains=False
         )
 
-    @patch(MODULE_PATH + "_WSSessionManager")
-    def test_detach(self, _WSSessionManager):
+    @patch(MODULE_PATH + "_FlatSessionManager")
+    def test_detach(self, _FlatSessionManager):
         self.target.attach()
 
         self.target.detach()
 
-        _WSSessionManager.return_value.close.assert_called_once_with()
+        _FlatSessionManager.return_value.close.assert_called_once_with()
 
-    @patch(MODULE_PATH + "_WSSessionManager")
-    def test_reset(self, _WSSessionManager):
+    def test_detach_notAttached(self):
+        self.target.detach()
+
+    @patch(MODULE_PATH + "_FlatSessionManager")
+    def test_reset(self, _FlatSessionManager):
         self.target.attach()
         self.target.dom_manager.reset = MagicMock()
 
         self.target.reset()
 
-        _WSSessionManager.return_value.reset.assert_called_once_with()
+        _FlatSessionManager.return_value.reset.assert_called_once_with()
         self.target.dom_manager.reset.assert_called_once_with()
 
-    @patch(MODULE_PATH + "_WSSessionManager")
-    def test_reset_notAttached(self, _WSSessionManager):
+    def test_reset_notAttached(self):
         with self.assertRaises(TargetNotAttachedError):
             self.target.reset()
+
+
+class Test_ServiceWorkerTarget_attach(TestCase):
+
+    @patch(MODULE_PATH + "_WSSessionManager")
+    def test(self, _WSSessionManager):
+        target = ServiceWorkerTarget(
+            {"id": "6", "type": "service_worker", "webSocketDebuggerUrl": "ws://localhost/worker"}, 10
+        )
+
+        target.attach()
+
+        _WSSessionManager.assert_called_once_with("ws://localhost/worker", 10)
+        self.assertEqual(_WSSessionManager.return_value, target.wsm)
 
 
 class Test_TargetsManager_get_opened_javascript_dialog:
@@ -1121,17 +1143,16 @@ class Test_TargetsManager_refresh_targets:
 
     @patch.object(_Target, "attach", autospec=True)
     @patch.object(TargetsManager, "_get_targets")
-    def test_skips_target_that_disappears_during_attachment(self, getTargets, attach):
+    @patch.object(TargetsManager, "browser_connection")
+    def test_skips_target_that_disappears_during_attachment(self, _browserConnection, getTargets, attach):
         manager = TargetsManager(5, 9222)
-        gone = {"id": "gone", "type": "page", "webSocketDebuggerUrl": "ws://localhost/gone"}
-        active = {"id": "active", "type": "page", "webSocketDebuggerUrl": "ws://localhost/active"}
+        gone = {"id": "gone", "type": "page"}
+        active = {"id": "active", "type": "page"}
         getTargets.side_effect = [[gone, active], [active]]
 
         def attachTarget(target):
             if target.id == "gone":
-                raise WebSocketBadStatusException(
-                    "Handshake status 500", 500, resp_body=b"No such target id: gone"
-                )
+                raise ResourceNotFoundError("No target with given id found")
 
         attach.side_effect = attachTarget
 
@@ -1142,27 +1163,25 @@ class Test_TargetsManager_refresh_targets:
 
     @patch.object(_Target, "attach")
     @patch.object(TargetsManager, "_get_targets")
-    def test_preserves_error_if_target_is_still_listed(self, getTargets, attach):
+    @patch.object(TargetsManager, "browser_connection")
+    def test_preserves_error_if_target_is_still_listed(self, _browserConnection, getTargets, attach):
         manager = TargetsManager(5, 9222)
-        target = {"id": "active", "type": "page", "webSocketDebuggerUrl": "ws://localhost/active"}
+        target = {"id": "active", "type": "page"}
         getTargets.side_effect = [[target], [target]]
-        attach.side_effect = WebSocketBadStatusException(
-            "Handshake status 500", 500, resp_body=b"No such target id: active"
-        )
+        attach.side_effect = ResourceNotFoundError("No target with given id found")
 
-        with pytest.raises(WebSocketBadStatusException):
+        with pytest.raises(ResourceNotFoundError):
             manager.refresh_targets()
 
     @patch.object(_Target, "attach")
     @patch.object(TargetsManager, "_get_targets")
-    def test_preserves_unrelated_handshake_error(self, getTargets, attach):
+    @patch.object(TargetsManager, "browser_connection")
+    def test_preserves_unrelated_error(self, _browserConnection, getTargets, attach):
         manager = TargetsManager(5, 9222)
-        getTargets.return_value = [{"id": "active", "type": "page", "webSocketDebuggerUrl": "ws://localhost/active"}]
-        attach.side_effect = WebSocketBadStatusException(
-            "Handshake status 500", 500, resp_body=b"Extension connection failure"
-        )
+        getTargets.return_value = [{"id": "active", "type": "page"}]
+        attach.side_effect = DevToolsTimeoutException("Timed out")
 
-        with pytest.raises(WebSocketBadStatusException):
+        with pytest.raises(DevToolsTimeoutException):
             manager.refresh_targets()
 
         getTargets.assert_called_once_with()
@@ -1951,6 +1970,42 @@ class Test_FlatSessionManager___init__(TestCase):
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
+class Test_FlatSessionManager__setup_ws_session(TestCase):
+
+    @patch.object(_FlatSessionManager, "enable_domain")
+    def test_wait_for_domains(self, enableDomain, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+
+        _FlatSessionManager(
+            connection, "tab", "session1", 5, domains={"Network": {"a": 1}, "Fetch": {}}, wait_for_domains=True
+        )
+
+        enableDomain.assert_called_once_with("Network", {"a": 1})
+        self.assertEqual(
+            [{"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"}],
+            _sent_messages(connection),
+        )
+
+    @patch.object(_BrowserConnection, "attach_to_target", return_value="session2")
+    @patch.object(_FlatSessionManager, "enable_domain")
+    def test_reattach_does_not_wait(self, enableDomain, _attachToTarget, _producerClass):
+        connection = _BrowserConnection("ws://localhost/browser", 5)
+        session = _FlatSessionManager(
+            connection, "tab", "session1", 5, domains={"Network": {}}, wait_for_domains=True
+        )
+        enableDomain.reset_mock()
+        connection._send_queue.clear()
+
+        session.reattach()
+
+        enableDomain.assert_not_called()
+        self.assertEqual([
+            {"id": 2, "method": "Inspector.enable", "params": {}, "sessionId": "session2"},
+            {"id": 3, "method": "Network.enable", "params": {}, "sessionId": "session2"},
+        ], _sent_messages(connection))
+
+
+@patch(MODULE_PATH + "_WSMessageProducer")
 class Test_FlatSessionManager_execute_async(TestCase):
 
     def test(self, _producerClass):
@@ -2120,7 +2175,7 @@ class Test_TargetsManager_wait_for_new_target(TestCase):
             )
         )
 
-        self.assertIsInstance(target, _FlatTarget)
+        self.assertIsInstance(target, _Target)
         self.assertEqual("new-tab", target.id)
         self.assertEqual("opener", target.info["openerId"])
         self.assertIs(target, manager._targets["new-tab"])
