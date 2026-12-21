@@ -9,21 +9,22 @@ from unittest.mock import MagicMock, patch
 from browserdebuggertools.chrome.interface import ChromeInterface
 from browserdebuggertools.exceptions import DevToolsTimeoutException
 from browserdebuggertools.targets_manager import _WSMessageProducer
-from tests.integrationtests.test_targets_manager import _DummyWebsocket
+from tests.integrationtests.test_targets_manager import _DummyBrowserWebsocket
 
 MODULE_PATH = "browserdebuggertools.chrome.interface."
 
 
-class _SlowWebsocket(_DummyWebsocket):
+class _UnresponsiveWebsocket(_DummyBrowserWebsocket):
+    """ Replies to browser level commands, but never to commands sent to the page session. """
 
-    def recv(self):
-        time.sleep(4)
-        return super(_SlowWebsocket, self).recv()
+    def send(self, data):
+        if "sessionId" not in json.loads(data):
+            super().send(data)
 
 
 class ChromeInterfaceTest(TestCase):
 
-    WEBSOCKET_CLS = _DummyWebsocket
+    WEBSOCKET_CLS = _DummyBrowserWebsocket
 
     def setUp(self):
         with patch.object(
@@ -31,11 +32,7 @@ class ChromeInterfaceTest(TestCase):
         ):
             from browserdebuggertools.targets_manager import requests
             get = MagicMock()
-            get.return_value.json.return_value = [{
-                "id": "abc123",
-                "webSocketDebuggerUrl": "ws://localhost:1234",
-                "type": "page"
-            }]
+            get.return_value.json.return_value = {"webSocketDebuggerUrl": "ws://localhost:1234/devtools/browser"}
             with patch.object(
                     requests, "get", new=get
             ):
@@ -66,7 +63,7 @@ class Test_ChromeInterface_take_screenshot(ChromeInterfaceTest):
 
 class Test_ChromeInterface_set_timeout(ChromeInterfaceTest):
 
-    WEBSOCKET_CLS = _SlowWebsocket
+    WEBSOCKET_CLS = _UnresponsiveWebsocket
 
     def test_timeout_exception_raised(self):
         start = time.time()
@@ -85,16 +82,28 @@ class Test_ChromeInterface_get_url(ChromeInterfaceTest):
     def _wsm(self):
         return self.interface._targets_manager.current_target.wsm
 
+    @property
+    def _ws(self):
+        return self.interface._targets_manager.browser_connection.producer.ws
+
     def load_pages(self, count):
-        mock_message = json.dumps({"method": "Page.domContentEventFired"})
+        mock_message = json.dumps(
+            {"method": "Page.domContentEventFired", "sessionId": _DummyBrowserWebsocket.SESSION_ID}
+        )
         for _ in range(count):
-            self._wsm._message_producer.ws.queue.append(mock_message)
+            self._ws.queue.append(mock_message)
 
     def load_js_pages(self, count):
-        mock_message = json.dumps({"method": "Page.navigatedWithinDocument", "params": {"url": ""}})
+        mock_message = json.dumps(
+            {
+                "method": "Page.navigatedWithinDocument",
+                "params": {"url": ""},
+                "sessionId": _DummyBrowserWebsocket.SESSION_ID
+            }
+        )
 
         for _ in range(count):
-            self._wsm._message_producer.ws.queue.append(mock_message)
+            self._ws.queue.append(mock_message)
 
     def test_page_enabled_cache(self):
         self._wsm._domains["Page"] = {}

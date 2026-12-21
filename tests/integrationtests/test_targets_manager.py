@@ -43,6 +43,26 @@ class _DummyWebsocket(object):
         raise socket.error("[Errno 11] Resource temporarily unavailable")
 
 
+class _DummyBrowserWebsocket(_DummyWebsocket):
+    """ A browser level websocket with a single page target, which replies to flat session commands. """
+
+    TARGET_ID = "abc123"
+    SESSION_ID = "session1"
+
+    def send(self, data):
+        data = json.loads(data)
+        if data["method"] == "Target.getTargets":
+            result = {"targetInfos": [{"targetId": self.TARGET_ID, "type": "page", "url": "about:blank"}]}
+        elif data["method"] == "Target.attachToTarget":
+            result = {"sessionId": self.SESSION_ID}
+        else:
+            result = "Some result"
+        response = {"result": result, "id": data["id"]}
+        if "sessionId" in data:
+            response["sessionId"] = data["sessionId"]
+        self.queue.append(json.dumps(response))
+
+
 class FullWebSocket(_DummyWebsocket):
 
     def send(self, data):
