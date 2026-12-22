@@ -505,9 +505,11 @@ class _BrowserConnection:
         configured (e.g. blocked urls, auth, headers) and observed from their very first request.
 
         Except tabs the browser opens itself, e.g. a link opened with ctrl+click, start loading their document
-        before they're paused. Every document request is paused at the browser level to catch these, and the
-        first one from a new page that wasn't seen by its own Network domain is failed and sent again by the
-        configured page.
+        before they're paused. While capturing new pages, every document request is paused at the browser level
+        to catch these, and the first one from a new page that wasn't seen by its own Network domain is failed
+        and sent again by the configured page. This isn't done all the time, as it delays every navigation.
+
+        Auto attach itself stays enabled, as disabling it would detach every auto attached page.
 
     :param on_new_page: Called on the messaging thread with the Target.attachedToTarget params of each new,
         paused page target. The target is resumed once it returns, or detached if it raises. The target won't
@@ -526,6 +528,9 @@ class _BrowserConnection:
         "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
     }
 
+    # Seconds document requests are still intercepted after capturing stops, for new pages yet to send theirs
+    _DOCUMENT_INTERCEPTION_GRACE_PERIOD = 10
+
     def __init__(self, ws_url, timeout, on_new_page: Optional[Callable[[dict], None]] = None):
         self.ws_url = ws_url
         self.timeout = timeout
@@ -539,13 +544,43 @@ class _BrowserConnection:
         self._attaching_target_ids = set()
         # New page targets, and their sessions, that haven't sent their first document request yet
         self._new_page_sessions: Dict[str, "_SessionManager"] = {}
+        self._intercepting_documents = False
+        # When document requests stop being intercepted, set once capturing new pages stops
+        self._document_interception_deadline: Optional[float] = None
         self.producer = _WSMessageProducer(
             self.ws_url, self._send_queue, self._process_message
         )
         self.producer.start()
         self.send_async("Target", "setAutoAttach", self._AUTO_ATTACH_PARAMS)
-        if self._on_new_page:
-            self.send_async("Fetch", "enable", self._DOCUMENT_FETCH_PARAMS)
+
+    def start_capturing_new_pages(self):
+        """ Intercepts document requests, so new pages that started loading before being configured are
+            navigated again. It waits until interception is enabled, so it applies to anything done afterwards.
+        """
+        with self._lock:
+            self._intercepting_documents = True
+            self._document_interception_deadline = None
+        self.execute("Fetch", "enable", self._DOCUMENT_FETCH_PARAMS)
+
+    def stop_capturing_new_pages(self):
+        """ Stops intercepting document requests once every new page has sent its first one,
+            or the grace period has passed.
+        """
+        with self._lock:
+            if self._intercepting_documents:
+                self._document_interception_deadline = time.monotonic() + self._DOCUMENT_INTERCEPTION_GRACE_PERIOD
+        self._stop_intercepting_documents_if_done()
+
+    def _stop_intercepting_documents_if_done(self):
+        with self._lock:
+            if self._document_interception_deadline is None:
+                return
+            if self._new_page_sessions and time.monotonic() < self._document_interception_deadline:
+                return
+            self._intercepting_documents = False
+            self._document_interception_deadline = None
+            self._new_page_sessions.clear()
+        self.send_async("Fetch", "disable")
 
     def __del__(self):
         self.close()
@@ -680,7 +715,7 @@ class _BrowserConnection:
             return
         with self._lock:
             session = self._sessions.get(params["sessionId"])
-            if session and session.is_domain_enabled("Network"):
+            if session and self._intercepting_documents and session.is_domain_enabled("Network"):
                 self._new_page_sessions[target_info["targetId"]] = session
         if session:
             # The session numbers its own commands, sending it with the connection's id could collide with them
@@ -705,6 +740,7 @@ class _BrowserConnection:
             session = self._new_page_sessions.pop(params.get("frameId"), None)
         if not session or params.get("networkId") or request["method"] != "GET":
             self.send_async("Fetch", "continueRequest", {"requestId": params["requestId"]})
+            self._stop_intercepting_documents_if_done()
             return
         logging.info(f"Navigating target {session.target_id} again, it started loading before being configured")
         self.send_async(
@@ -719,6 +755,7 @@ class _BrowserConnection:
             # The browser already applied the referrer policy to the header, so it's sent as it is
             navigate_params.update(referrer=referrer, referrerPolicy="unsafeUrl")
         session.execute_async("Page", "navigate", navigate_params)
+        self._stop_intercepting_documents_if_done()
 
     def _on_detached_from_target(self, params):
         session_id = params["sessionId"]
@@ -728,6 +765,7 @@ class _BrowserConnection:
                 self._new_page_sessions.pop(session.target_id, None)
         if session:
             session.on_detached(f"Target {session.target_id} was detached")
+        self._stop_intercepting_documents_if_done()
 
 
 class _DOMManager:
@@ -941,6 +979,18 @@ class TargetsManager:
                     self._browser_connection.unregister(target.wsm.session_id)
                 raise
             self._targets[target.id] = target
+
+    @contextlib.contextmanager
+    def capture_new_pages(self):
+        """ Ensures new page targets opened within the block are captured from their very first request,
+            including tabs the browser opens itself, e.g. a link opened with ctrl+click.
+        """
+        browser_connection = self.browser_connection
+        browser_connection.start_capturing_new_pages()
+        try:
+            yield
+        finally:
+            browser_connection.stop_capturing_new_pages()
 
     def wait_for_new_target(self, previous_target_ids, timeout=5) -> _Target:
         """ Waits for a page target that isn't one of the given targets to be attached.

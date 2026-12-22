@@ -562,25 +562,26 @@ class SwitchTabTest(ChromeInterfaceTest):
         self.addCleanup(setattr, targets_manager, "_configure_new_target", None)
         previous_target_ids = set(self.devtools_client.targets)
 
-        self.devtools_client.execute(
-            "Runtime", "evaluate",
-            {
-                "expression": """
-                    const form = document.createElement("form");
-                    form.action = "/echo_request";
-                    form.target = "_blank";
-                    form.method = "POST";
-                    const input = document.createElement("input");
-                    input.name = "value";
-                    input.value = "original body";
-                    form.append(input);
-                    document.body.append(form);
-                    form.submit();
-                """,
-                "userGesture": True
-            }
-        )
-        new_target = self.devtools_client.wait_for_new_target(previous_target_ids)
+        with self.devtools_client.capture_new_pages():
+            self.devtools_client.execute(
+                "Runtime", "evaluate",
+                {
+                    "expression": """
+                        const form = document.createElement("form");
+                        form.action = "/echo_request";
+                        form.target = "_blank";
+                        form.method = "POST";
+                        const input = document.createElement("input");
+                        input.name = "value";
+                        input.value = "original body";
+                        form.append(input);
+                        document.body.append(form);
+                        form.submit();
+                    """,
+                    "userGesture": True
+                }
+            )
+            new_target = self.devtools_client.wait_for_new_target(previous_target_ids)
         self.devtools_client.switch_target(new_target.id)
         self._assert_dom_complete()
         response = self.devtools_client.execute_javascript("document.body.innerText")

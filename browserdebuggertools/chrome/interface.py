@@ -145,6 +145,20 @@ class ChromeInterface:
         """
         return self._targets_manager.wait_for_new_target(previous_target_ids, timeout=timeout)
 
+    def capture_new_pages(self):
+        """ A context manager that ensures new page targets opened within it are captured from their very first
+            request, including tabs the browser opens itself, e.g. a link opened with ctrl+click.
+            It delays every navigation while active, so only use it around actions that open new pages.
+
+        Usage example:
+
+            previous_target_ids = set(interface.targets)
+            with interface.capture_new_pages():
+                interface.execute_javascript("document.querySelector('a').click()")
+                new_target = interface.wait_for_new_target(previous_target_ids)
+        """
+        return self._targets_manager.capture_new_pages()
+
     def detach_pages(self):
         """ Drop page connections without disconnecting the browser-level session. """
         self._targets_manager.detach_pages()
