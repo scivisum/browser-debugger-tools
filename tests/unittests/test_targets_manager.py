@@ -786,22 +786,10 @@ class Test_Target(unittest.TestCase):
 
         self.connection.attach_to_target.assert_called_once_with(4)
         _SessionManager.assert_called_once_with(
-            self.connection, 4, self.connection.attach_to_target.return_value, 10, domains={"Page": {}},
-            wait_for_domains=True
+            self.connection, 4, self.connection.attach_to_target.return_value, 10, domains={"Page": {}}
         )
         self.assertEqual(_SessionManager.return_value, self.target.wsm)
         self.assertEqual(_SessionManager.return_value, self.target.dom_manager._socket_handler)
-
-    @patch(MODULE_PATH + "_SessionManager")
-    def test_attach_session(self, _SessionManager):
-        target = _Target({"id": 4, "type": "page"}, 10, self.connection, session_id="session", domains={"Page": {}})
-
-        target.attach()
-
-        self.connection.attach_to_target.assert_not_called()
-        _SessionManager.assert_called_once_with(
-            self.connection, 4, "session", 10, domains={"Page": {}}, wait_for_domains=False
-        )
 
     @patch(MODULE_PATH + "_SessionManager")
     def test_detach(self, _SessionManager):
@@ -841,7 +829,7 @@ class Test_ServiceWorkerTarget_attach(TestCase):
 
         connection.attach_to_target.assert_called_once_with("6")
         _SessionManager.assert_called_once_with(
-            connection, "6", "session1", 10, domains={}, wait_for_domains=True
+            connection, "6", "session1", 10, domains={}
         )
         self.assertEqual(_SessionManager.return_value, target.wsm)
 
@@ -1145,14 +1133,14 @@ class Test_TargetsManager_refresh_targets_auto_attached(TestCase):
         adopted = MagicMock()
 
         def getTargetsThenAdopt():
-            manager._targets["popup"] = adopted
+            manager._targets["new-tab"] = adopted
             return [{"id": "active", "type": "page"}]
 
         getTargets.side_effect = getTargetsThenAdopt
 
         result = manager.refresh_targets()
 
-        self.assertEqual({"active", "popup"}, set(result))
+        self.assertEqual({"active", "new-tab"}, set(result))
         adopted.detach.assert_not_called()
 
     @patch.object(_Target, "detach")
@@ -1501,14 +1489,6 @@ class Test__DOMManager_describe_node(DOMManagerTest):
         )
 
 
-def _attached_params(target_id="new-tab", session_id="session1", waiting=True, target_type="page"):
-    return {
-        "sessionId": session_id,
-        "waitingForDebugger": waiting,
-        "targetInfo": {"targetId": target_id, "type": target_type, "url": "about:blank", "openerId": "opener"},
-    }
-
-
 def _sent_messages(connection):
     return [json.loads(message) for message in connection._send_queue]
 
@@ -1522,9 +1502,6 @@ def _new_connection(*args, **kwargs):
     return connection
 
 
-_AUTO_ATTACH_PARAMS = {
-    "autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True, "filter": [{"type": "page"}]
-}
 _DOCUMENT_FETCH_PARAMS = {
     "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
 }
@@ -1534,103 +1511,63 @@ class Test_BrowserConnection___init__(TestCase):
 
     @patch(MODULE_PATH + "_WSMessageProducer")
     def test(self, producerClass):
-        onNewPage = MagicMock()
-
-        connection = _BrowserConnection("ws://localhost/browser", 5, on_new_page=onNewPage)
+        connection = _BrowserConnection("ws://localhost/browser", 5)
 
         producerClass.assert_called_once_with(
             "ws://localhost/browser", connection._send_queue, connection._process_message
         )
         producerClass.return_value.start.assert_called_once_with()
         self.assertEqual(producerClass.return_value, connection.producer)
-        self.assertEqual(onNewPage, connection._on_new_page)
-        self.assertEqual(
-            [{"id": 1, "method": "Target.setAutoAttach", "params": _AUTO_ATTACH_PARAMS}],
-            _sent_messages(connection),
-        )
+        self.assertEqual([], _sent_messages(connection))
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
-class Test_BrowserConnection_start_capturing_new_pages(TestCase):
+class Test_BrowserConnection_capture_new_pages(TestCase):
 
     @patch.object(_BrowserConnection, "execute")
     def test(self, execute, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
-        connection._document_interception_deadline = 1
+        session = MagicMock()
+        session.is_domain_enabled.return_value = False
+        session.execute.return_value = {"frameTree": {
+            "frame": {"id": "old-tab"},
+            "childFrames": [{"frame": {"id": "child"}, "childFrames": [{"frame": {"id": "nested"}}]}],
+        }}
 
-        connection.start_capturing_new_pages()
+        with connection.capture_new_pages({"old-tab": session}):
+            self.assertTrue(connection._intercepting_documents)
+            connection._on_document_request_paused(_paused_params(frame_id="nested"))
+            self.assertEqual([_CONTINUE_MESSAGE], _sent_messages(connection))
 
-        execute.assert_called_once_with("Fetch", "enable", _DOCUMENT_FETCH_PARAMS)
-        self.assertTrue(connection._intercepting_documents)
-        self.assertIsNone(connection._document_interception_deadline)
+        self.assertEqual([
+            call("Fetch", "enable", _DOCUMENT_FETCH_PARAMS), call("Fetch", "disable")
+        ], execute.call_args_list)
+        self.assertEqual([call("Page", "enable"), call("Page", "getFrameTree")], session.execute.call_args_list)
+        session.stop_tracking_frames.assert_called_once_with()
+        self.assertFalse(connection._existing_frame_ids)
 
 
-_FETCH_DISABLE_MESSAGE = {"id": 1, "method": "Fetch.disable", "params": {}}
-
-
-@patch(MODULE_PATH + "time.monotonic", new=MagicMock(return_value=100))
+@patch.object(_BrowserConnection, "execute")
 @patch(MODULE_PATH + "_WSMessageProducer")
 class Test_BrowserConnection_stop_capturing_new_pages(TestCase):
 
-    def test_stops_intercepting(self, _producerClass):
+    def test_stops_intercepting(self, _producerClass, execute):
         connection = _new_connection("ws://localhost/browser", 5)
         connection._intercepting_documents = True
+        connection._paused_documents.append(_paused_params())
 
         connection.stop_capturing_new_pages()
 
-        self.assertEqual([_FETCH_DISABLE_MESSAGE], _sent_messages(connection))
+        execute.assert_called_once_with("Fetch", "disable")
         self.assertFalse(connection._intercepting_documents)
-        self.assertIsNone(connection._document_interception_deadline)
+        self.assertFalse(connection._paused_documents)
 
-    def test_waits_for_new_pages_first_document_request(self, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        connection._intercepting_documents = True
-        connection._new_page_sessions["new-tab"] = MagicMock()
-
-        connection.stop_capturing_new_pages()
-
-        self.assertEqual([], _sent_messages(connection))
-        self.assertTrue(connection._intercepting_documents)
-        self.assertEqual(110, connection._document_interception_deadline)
-
-    def test_not_capturing(self, _producerClass):
+    def test_not_capturing(self, _producerClass, execute):
         connection = _new_connection("ws://localhost/browser", 5)
 
         connection.stop_capturing_new_pages()
 
-        self.assertEqual([], _sent_messages(connection))
-
-
-@patch(MODULE_PATH + "_WSMessageProducer")
-class Test_BrowserConnection__stop_intercepting_documents_if_done(TestCase):
-
-    @parameterized.expand([
-        ("no_new_pages", {}, 100, True),
-        ("grace_period_passed", {"new-tab": MagicMock()}, 110, True),
-        ("new_page_pending", {"new-tab": MagicMock()}, 109, False),
-    ])
-    @patch(MODULE_PATH + "time.monotonic")
-    def test(self, _name, newPageSessions, now, expectStopped, monotonic, _producerClass):
-        monotonic.return_value = now
-        connection = _new_connection("ws://localhost/browser", 5)
-        connection._intercepting_documents = True
-        connection._document_interception_deadline = 110
-        connection._new_page_sessions.update(newPageSessions)
-
-        connection._stop_intercepting_documents_if_done()
-
-        self.assertEqual([_FETCH_DISABLE_MESSAGE] if expectStopped else [], _sent_messages(connection))
-        self.assertEqual(not expectStopped, connection._intercepting_documents)
-        self.assertEqual({} if expectStopped else newPageSessions, connection._new_page_sessions)
-
-    def test_still_capturing(self, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        connection._intercepting_documents = True
-
-        connection._stop_intercepting_documents_if_done()
-
-        self.assertEqual([], _sent_messages(connection))
-        self.assertTrue(connection._intercepting_documents)
+        execute.assert_not_called()
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
@@ -1652,10 +1589,10 @@ class Test_BrowserConnection_send_async(TestCase):
         connection = _new_connection("ws://localhost/browser", 5)
         connection.send_async("Target", "setDiscoverTargets")
 
-        connection.send_async("Runtime", "runIfWaitingForDebugger", session_id="session1")
+        connection.send_async("Runtime", "enable", session_id="session1")
 
         self.assertEqual(
-            {"id": 2, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
+            {"id": 2, "method": "Runtime.enable", "params": {}, "sessionId": "session1"},
             _sent_messages(connection)[1],
         )
 
@@ -1721,23 +1658,16 @@ class Test_BrowserConnection_execute(TestCase):
 @patch(MODULE_PATH + "_WSMessageProducer")
 class Test_BrowserConnection_attach_to_target(TestCase):
 
-    def test(self, _producerClass):
+    @patch.object(_BrowserConnection, "execute", return_value={"sessionId": "session1"})
+    def test(self, execute, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
-        attachingTargetIds = []
 
-        def execute(*_args, **_kwargs):
-            attachingTargetIds.extend(connection._attaching_target_ids)
-            return {"sessionId": "session1"}
-
-        with patch.object(connection, "execute", side_effect=execute) as executeMock:
-            sessionId = connection.attach_to_target("new-tab")
+        sessionId = connection.attach_to_target("new-tab")
 
         self.assertEqual("session1", sessionId)
-        executeMock.assert_called_once_with(
+        execute.assert_called_once_with(
             "Target", "attachToTarget", {"targetId": "new-tab", "flatten": True}
         )
-        self.assertEqual(["new-tab"], attachingTargetIds)
-        self.assertEqual(set(), connection._attaching_target_ids)
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
@@ -1770,15 +1700,6 @@ class Test_BrowserConnection__process_message(TestCase):
 
         self.assertEqual({}, connection._results)
 
-    @patch.object(_BrowserConnection, "_on_attached_to_target")
-    def test_attached_to_target(self, onAttachedToTarget, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        params = _attached_params()
-
-        connection._process_message({"method": "Target.attachedToTarget", "params": params})
-
-        onAttachedToTarget.assert_called_once_with(params)
-
     @patch.object(_BrowserConnection, "_on_document_request_paused")
     def test_document_request_paused(self, onDocumentRequestPaused, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
@@ -1792,7 +1713,6 @@ class Test_BrowserConnection__process_message(TestCase):
         connection = _new_connection("ws://localhost/browser", 5)
         session = MagicMock(target_id="new-tab")
         connection.register("session1", session)
-        connection._new_page_sessions["new-tab"] = session
 
         connection._process_message(
             {"method": "Target.detachedFromTarget", "params": {"sessionId": "session1", "targetId": "new-tab"}}
@@ -1800,7 +1720,6 @@ class Test_BrowserConnection__process_message(TestCase):
 
         session.on_detached.assert_called_once_with("Target new-tab was detached")
         self.assertEqual({}, connection._sessions)
-        self.assertEqual({}, connection._new_page_sessions)
 
     def test_unknown_detached_from_target(self, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
@@ -1812,204 +1731,61 @@ class Test_BrowserConnection__process_message(TestCase):
         self.assertEqual({}, connection._sessions)
 
 
-_RESUME_MESSAGE = {"id": 1, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"}
-_DETACH_MESSAGE = {"id": 2, "method": "Target.detachFromTarget", "params": {"sessionId": "session1"}}
-
-
-@patch(MODULE_PATH + "_WSMessageProducer")
-class Test_BrowserConnection__on_attached_to_target(TestCase):
-
-    def test_new_page(self, _producerClass):
-        onNewPage = MagicMock()
-        connection = _new_connection("ws://localhost/browser", 5, on_new_page=onNewPage)
-        params = _attached_params()
-
-        connection._on_attached_to_target(params)
-
-        onNewPage.assert_called_once_with(params)
-        self.assertEqual([_RESUME_MESSAGE], _sent_messages(connection))
-
-    @parameterized.expand([
-        ("network_enabled", True, True, {"new-tab": "session"}),
-        ("network_disabled", True, False, {}),
-        ("not_capturing", False, True, {}),
-    ])
-    def test_new_page_resumed_by_its_session(
-        self, _producerClass, _name, intercepting, networkEnabled, expectedNewPageSessions
-    ):
-        session = MagicMock()
-        session.is_domain_enabled.return_value = networkEnabled
-        connection = _new_connection("ws://localhost/browser", 5)
-        connection._intercepting_documents = intercepting
-        connection._on_new_page = lambda params: connection.register(params["sessionId"], session)
-
-        connection._on_attached_to_target(_attached_params())
-
-        session.execute_async.assert_called_once_with("Runtime", "runIfWaitingForDebugger")
-        self.assertEqual([], _sent_messages(connection))
-        self.assertEqual(
-            {targetId: session for targetId in expectedNewPageSessions}, connection._new_page_sessions
-        )
-
-    @patch(MODULE_PATH + "logging")
-    def test_new_page_handler_fails(self, _logging, _producerClass):
-        onNewPage = MagicMock(side_effect=DevToolsException("failed"))
-        connection = _new_connection("ws://localhost/browser", 5, on_new_page=onNewPage)
-
-        connection._on_attached_to_target(_attached_params())
-
-        self.assertEqual([_RESUME_MESSAGE, _DETACH_MESSAGE], _sent_messages(connection))
-
-    @parameterized.expand([
-        ("no_handler", None, _attached_params()),
-        ("not_a_page", MagicMock(), _attached_params(target_type="iframe")),
-    ])
-    def test_released(self, _producerClass, _name, onNewPage, params):
-        connection = _new_connection("ws://localhost/browser", 5, on_new_page=onNewPage)
-
-        connection._on_attached_to_target(params)
-
-        if onNewPage:
-            onNewPage.assert_not_called()
-        self.assertEqual([_RESUME_MESSAGE, _DETACH_MESSAGE], _sent_messages(connection))
-
-    def test_released_when_not_waiting(self, _producerClass):
-        onNewPage = MagicMock()
-        connection = _new_connection("ws://localhost/browser", 5, on_new_page=onNewPage)
-
-        connection._on_attached_to_target(_attached_params(waiting=False))
-
-        onNewPage.assert_not_called()
-        self.assertEqual(
-            [{"id": 1, "method": "Target.detachFromTarget", "params": {"sessionId": "session1"}}],
-            _sent_messages(connection),
-        )
-
-    def test_ignores_registered_session(self, _producerClass):
-        onNewPage = MagicMock()
-        connection = _new_connection("ws://localhost/browser", 5, on_new_page=onNewPage)
-        connection.register("session1", MagicMock())
-
-        connection._on_attached_to_target(_attached_params())
-
-        onNewPage.assert_not_called()
-        self.assertEqual([], _sent_messages(connection))
-
-    def test_ignores_target_being_attached_when_not_waiting(self, _producerClass):
-        onNewPage = MagicMock()
-        connection = _new_connection("ws://localhost/browser", 5, on_new_page=onNewPage)
-        connection._attaching_target_ids.add("new-tab")
-
-        connection._on_attached_to_target(_attached_params(waiting=False))
-
-        onNewPage.assert_not_called()
-        self.assertEqual([], _sent_messages(connection))
-
-    def test_releases_paused_target_being_attached(self, _producerClass):
-        onNewPage = MagicMock()
-        connection = _new_connection("ws://localhost/browser", 5, on_new_page=onNewPage)
-        connection._attaching_target_ids.add("new-tab")
-
-        connection._on_attached_to_target(_attached_params())
-
-        onNewPage.assert_not_called()
-        self.assertEqual([_RESUME_MESSAGE, _DETACH_MESSAGE], _sent_messages(connection))
-
-
-def _paused_params(frame_id="new-tab", network_id=None, method="GET", headers=None):
-    params = {
+def _paused_params(frame_id="new-tab"):
+    return {
         "requestId": "interception-1",
         "frameId": frame_id,
         "resourceType": "Document",
-        "request": {
-            "url": "https://example.com/page",
-            "method": method,
-            "headers": {"Referer": "https://example.com/"} if headers is None else headers,
-        },
+        "request": {"url": "https://example.com/page", "method": "GET"},
     }
-    if network_id:
-        params["networkId"] = network_id
-    return params
 
 
 _CONTINUE_MESSAGE = {"id": 1, "method": "Fetch.continueRequest", "params": {"requestId": "interception-1"}}
-_FAIL_MESSAGE = {
-    "id": 1, "method": "Fetch.failRequest", "params": {"requestId": "interception-1", "errorReason": "Aborted"}
-}
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
 class Test_BrowserConnection__on_document_request_paused(TestCase):
 
-    @parameterized.expand([("Referer",), ("referer",)])
-    @patch(MODULE_PATH + "logging")
-    def test_navigates_again(self, headerName, _logging, _producerClass):
+    def test_continues_outside_capture(self, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
-        session = MagicMock()
-        connection._new_page_sessions["new-tab"] = session
 
-        connection._on_document_request_paused(_paused_params(headers={headerName: "https://example.com/"}))
-
-        self.assertEqual([_FAIL_MESSAGE], _sent_messages(connection))
-        session.execute_async.assert_called_once_with(
-            "Page", "navigate",
-            {
-                "url": "https://example.com/page",
-                "transitionType": "link",
-                "referrer": "https://example.com/",
-                "referrerPolicy": "unsafeUrl",
-            }
-        )
-        self.assertEqual({}, connection._new_page_sessions)
-
-    @patch(MODULE_PATH + "logging")
-    def test_navigates_again_without_referrer(self, _logging, _producerClass):
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = MagicMock()
-        connection._new_page_sessions["new-tab"] = session
-
-        connection._on_document_request_paused(_paused_params(headers={}))
-
-        self.assertEqual([_FAIL_MESSAGE], _sent_messages(connection))
-        session.execute_async.assert_called_once_with(
-            "Page", "navigate", {"url": "https://example.com/page", "transitionType": "link"}
-        )
-
-    @parameterized.expand([
-        ("seen_by_the_page", _paused_params(network_id="network-1"), {}),
-        ("post", _paused_params(method="POST"), {}),
-        ("not_a_new_page", _paused_params(frame_id="frame"), {"new-tab": "session"}),
-    ])
-    def test_continues(self, _producerClass, _name, params, expectedNewPageSessions):
-        connection = _new_connection("ws://localhost/browser", 5)
-        session = MagicMock()
-        connection._new_page_sessions["new-tab"] = session
-
-        connection._on_document_request_paused(params)
+        connection._on_document_request_paused(_paused_params())
 
         self.assertEqual([_CONTINUE_MESSAGE], _sent_messages(connection))
-        session.execute_async.assert_not_called()
-        self.assertEqual(
-            {targetId: session for targetId in expectedNewPageSessions}, connection._new_page_sessions
-        )
 
-    @parameterized.expand([
-        ("navigated_again", _paused_params(), _FAIL_MESSAGE),
-        ("continued", _paused_params(network_id="network-1"), _CONTINUE_MESSAGE),
-    ])
-    @patch(MODULE_PATH + "logging", new=MagicMock())
-    def test_stops_intercepting_after_capturing_stopped(self, _name, params, expectedMessage, _producerClass):
+    def test_only_holds_matching_frame(self, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
         connection._intercepting_documents = True
-        connection._document_interception_deadline = float("inf")
-        connection._new_page_sessions["new-tab"] = MagicMock()
+        connection._existing_frame_ids.add("old-tab")
+        other = _paused_params(frame_id="old-tab")
+        newTab = dict(_paused_params(), requestId="new-tab-request")
+        connection._on_document_request_paused(other)
+        connection._on_document_request_paused(newTab)
 
-        connection._on_document_request_paused(params)
+        self.assertEqual([_CONTINUE_MESSAGE], _sent_messages(connection))
+        request = connection.wait_for_paused_document("new-tab", MagicMock(timed_out=False))
 
-        self.assertEqual(
-            [expectedMessage, {"id": 2, "method": "Fetch.disable", "params": {}}], _sent_messages(connection)
-        )
-        self.assertFalse(connection._intercepting_documents)
+        self.assertIs(newTab, request)
+        self.assertEqual([_CONTINUE_MESSAGE], _sent_messages(connection))
+
+    def test_releases_queued_iframe_when_existing_tab_reports_attachment(self, _producerClass):
+        connection = _new_connection("ws://localhost/browser", 5)
+        connection._intercepting_documents = True
+        connection._existing_page_ids.add("old-tab")
+        session = MagicMock(target_id="old-tab")
+        connection.register("old-session", session)
+        connection._on_document_request_paused(_paused_params(frame_id="iframe"))
+        newTab = dict(_paused_params(), requestId="new-tab-request")
+        connection._on_document_request_paused(newTab)
+
+        connection._process_message({
+            "sessionId": "old-session",
+            "method": "Page.frameAttached",
+            "params": {"frameId": "iframe", "parentFrameId": "old-tab"},
+        })
+
+        self.assertEqual([_CONTINUE_MESSAGE], _sent_messages(connection))
+        self.assertEqual([newTab], list(connection._paused_documents))
 
 
 @patch(MODULE_PATH + "_WSMessageProducer")
@@ -2042,16 +1818,12 @@ class Test_SessionManager___init__(TestCase):
     def test(self, producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
 
-        session = _SessionManager(
-            connection, "new-tab", "session1", 5, domains={"Network": {}, "Fetch": {}, "Page": {}}
-        )
+        session = _SessionManager(connection, "new-tab", "session1", 5)
 
         self.assertEqual(1, producerClass.call_count)
         self.assertEqual(session, connection._sessions["session1"])
         self.assertEqual([
             {"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"},
-            {"id": 2, "method": "Network.enable", "params": {}, "sessionId": "session1"},
-            {"id": 3, "method": "Page.enable", "params": {}, "sessionId": "session1"},
         ], _sent_messages(connection))
 
 
@@ -2059,14 +1831,14 @@ class Test_SessionManager___init__(TestCase):
 class Test_SessionManager__setup_session(TestCase):
 
     @patch.object(_SessionManager, "enable_domain")
-    def test_wait_for_domains(self, enableDomain, _producerClass):
+    def test_waits_for_configured_domains_except_fetch(self, enableDomain, _producerClass):
         connection = _new_connection("ws://localhost/browser", 5)
 
         _SessionManager(
-            connection, "tab", "session1", 5, domains={"Network": {"a": 1}, "Fetch": {}}, wait_for_domains=True
+            connection, "tab", "session1", 5, domains={"Network": {"a": 1}, "Fetch": {}, "Page": {}}
         )
 
-        enableDomain.assert_called_once_with("Network", {"a": 1})
+        self.assertEqual([call("Network", {"a": 1}), call("Page", {})], enableDomain.call_args_list)
         self.assertEqual(
             [{"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"}],
             _sent_messages(connection),
@@ -2168,15 +1940,6 @@ class Test_SessionManager__check_message_producer(TestCase):
         self.assertEqual("session1", session.session_id)
 
 
-def _manager_with_connection(**kwargs):
-    """ A manager with a browser connection, without the messages the connection sends when it connects. """
-    manager = TargetsManager(5, 9222, **kwargs)
-    connection = manager.browser_connection
-    connection._send_queue.clear()
-    connection._command_ids = itertools.count(1)
-    return manager, connection
-
-
 @patch.object(TargetsManager, "_get_browser_version", return_value={"webSocketDebuggerUrl": "ws://localhost/browser"})
 @patch(MODULE_PATH + "_WSMessageProducer")
 class Test_TargetsManager_browser_connection(TestCase):
@@ -2188,106 +1951,61 @@ class Test_TargetsManager_browser_connection(TestCase):
 
         self.assertIs(connection, manager.browser_connection)
         self.assertEqual(1, producerClass.call_count)
-        self.assertEqual(manager._on_new_page, connection._on_new_page)
-
-
-@patch.object(TargetsManager, "_get_browser_version", return_value={"webSocketDebuggerUrl": "ws://localhost/browser"})
-@patch(MODULE_PATH + "_WSMessageProducer")
-class Test_TargetsManager__on_new_page(TestCase):
-
-    def test(self, _producerClass, _getVersion):
-        configure = MagicMock()
-        manager, connection = _manager_with_connection(domains={"Network": {}}, configure_new_target=configure)
-
-        manager._on_new_page(_attached_params())
-
-        target = manager._targets["new-tab"]
-        self.assertIsInstance(target, _Target)
-        self.assertEqual("opener", target.info["openerId"])
-        self.assertEqual("session1", target.wsm.session_id)
-        configure.assert_called_once_with(target)
-        self.assertEqual([
-            {"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"},
-            {"id": 2, "method": "Network.enable", "params": {}, "sessionId": "session1"},
-        ], _sent_messages(connection))
-
-    def test_without_configurer(self, _producerClass, _getVersion):
-        manager, _connection = _manager_with_connection()
-
-        manager._on_new_page(_attached_params())
-
-        self.assertEqual(["new-tab"], list(manager._targets))
-
-    def test_already_attached(self, _producerClass, _getVersion):
-        manager, connection = _manager_with_connection()
-        existing = MagicMock()
-        manager._targets["new-tab"] = existing
-
-        with self.assertRaisesRegex(DevToolsException, "Target new-tab is already attached"):
-            manager._on_new_page(_attached_params())
-
-        self.assertIs(existing, manager._targets["new-tab"])
-        self.assertEqual([], _sent_messages(connection))
-
-    def test_configure_fails(self, _producerClass, _getVersion):
-        configure = MagicMock(side_effect=MockException("configure failed"))
-        manager, connection = _manager_with_connection(configure_new_target=configure)
-
-        with self.assertRaisesRegex(MockException, "configure failed"):
-            manager._on_new_page(_attached_params())
-
-        self.assertEqual({}, manager._targets)
-        self.assertEqual({}, connection._sessions)
-
-    def test_adopted_from_auto_attach(self, _producerClass, _getVersion):
-        configure = MagicMock()
-        manager, connection = _manager_with_connection(configure_new_target=configure)
-
-        connection._on_attached_to_target(_attached_params())
-
-        configure.assert_called_once_with(manager._targets["new-tab"])
-        self.assertEqual([
-            {"id": 1, "method": "Inspector.enable", "params": {}, "sessionId": "session1"},
-            {"id": 2, "method": "Runtime.runIfWaitingForDebugger", "params": {}, "sessionId": "session1"},
-        ], _sent_messages(connection))
 
 
 class Test_TargetsManager_wait_for_new_target(TestCase):
 
-    @staticmethod
-    def _target(target_type="page"):
-        return MagicMock(type=target_type)
-
+    @patch.object(TargetsManager, "_commit_new_tab_placeholder")
+    @patch.object(TargetsManager, "refresh_targets")
+    @patch.object(TargetsManager, "_get_targets", return_value=[
+        {"id": "old", "type": "page"}, {"id": "worker", "type": "service_worker"}, {"id": "new", "type": "page"}
+    ])
     @patch.object(TargetsManager, "browser_connection")
-    @patch(MODULE_PATH + "_Timer", new=MagicMock(return_value=MagicMock(timed_out=False)))
-    def test(self, _browserConnection):
-        manager = TargetsManager(5, 9222)
-        new = self._target()
-        manager._targets = {"old": self._target(), "worker": self._target("service_worker"), "new": new}
+    def test_configures_after_placeholder_and_before_reload(
+        self, browserConnection, _getTargets, refreshTargets, commitPlaceholder
+    ):
+        actions = MagicMock()
+        target = actions.target
+        refreshTargets.return_value = {"new": target}
+        actions.attach_mock(commitPlaceholder, "commit_placeholder")
+        manager = TargetsManager(5, 9222, configure_new_target=actions.configure)
 
         result = manager.wait_for_new_target(["old"])
 
-        self.assertIs(new, result)
+        self.assertIs(target, result)
+        targetId, timer = browserConnection.wait_for_paused_document.call_args.args
+        self.assertEqual("new", targetId)
+        self.assertEqual([
+            call.commit_placeholder(browserConnection.wait_for_paused_document.return_value, target.wsm, timer),
+            call.configure(target),
+            call.target.reset(),
+            call.target.wsm.execute("Page", "reload"),
+        ], actions.mock_calls)
 
-    @patch(MODULE_PATH + "time.sleep")
+    @patch.object(TargetsManager, "refresh_targets")
+    @patch.object(TargetsManager, "_get_targets", return_value=[{"id": "new", "type": "page"}])
     @patch.object(TargetsManager, "browser_connection")
-    @patch(MODULE_PATH + "_Timer", new=MagicMock(return_value=MagicMock(timed_out=False)))
-    def test_waits(self, browserConnection, sleep):
-        manager = TargetsManager(5, 9222)
-        new = self._target()
-        sleep.side_effect = lambda _seconds: manager._targets.update(new=new)
+    def test_configures_blank_tab_without_waiting_for_request_or_reloading(
+        self, browserConnection, _getTargets, refreshTargets
+    ):
+        target = MagicMock()
+        refreshTargets.return_value = {"new": target}
+        configure = MagicMock()
+        manager = TargetsManager(5, 9222, configure_new_target=configure)
 
-        result = manager.wait_for_new_target([])
+        result = manager.wait_for_new_target(["old"], wait_for_document=False)
 
-        self.assertIs(new, result)
-        browserConnection.check.assert_called_once_with()
+        self.assertIs(target, result)
+        configure.assert_called_once_with(target)
+        browserConnection.wait_for_paused_document.assert_not_called()
+        target.reset.assert_not_called()
+        target.wsm.execute.assert_not_called()
 
     @patch(MODULE_PATH + "time.sleep", new=MagicMock())
     @patch.object(TargetsManager, "browser_connection")
     @patch(MODULE_PATH + "_Timer", new=MagicMock(return_value=MagicMock(timed_out=True)))
     def test_timeout(self, _browserConnection):
         manager = TargetsManager(5, 9222)
-        manager._targets = {"old": self._target()}
 
         with self.assertRaisesRegex(TimeoutError, "Timed out waiting for a new target"):
             manager.wait_for_new_target(["old"])
@@ -2298,12 +2016,14 @@ class Test_TargetsManager_capture_new_pages(TestCase):
     @patch.object(TargetsManager, "browser_connection")
     def test(self, browserConnection):
         manager = TargetsManager(5, 9222)
+        target = MagicMock()
+        manager._targets["old"] = target
 
         with manager.capture_new_pages():
-            browserConnection.start_capturing_new_pages.assert_called_once_with()
-            browserConnection.stop_capturing_new_pages.assert_not_called()
+            browserConnection.capture_new_pages.assert_called_once_with({"old": target.wsm})
+            browserConnection.capture_new_pages.return_value.__enter__.assert_called_once_with()
 
-        browserConnection.stop_capturing_new_pages.assert_called_once_with()
+        browserConnection.capture_new_pages.return_value.__exit__.assert_called_once_with(None, None, None)
 
     @patch.object(TargetsManager, "browser_connection")
     def test_stops_on_error(self, browserConnection):
@@ -2313,7 +2033,7 @@ class Test_TargetsManager_capture_new_pages(TestCase):
             with manager.capture_new_pages():
                 raise ValueError()
 
-        browserConnection.stop_capturing_new_pages.assert_called_once_with()
+        browserConnection.capture_new_pages.return_value.__exit__.assert_called_once()
 
 
 class Test_TargetsManager_detach_all_browser_connection(TestCase):

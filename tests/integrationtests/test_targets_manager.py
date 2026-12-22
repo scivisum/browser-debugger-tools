@@ -63,12 +63,11 @@ class _DummyBrowserWebsocket(_DummyWebsocket):
         self.queue.append(json.dumps(response))
 
 
-def _session_manager(timeout, domains=None, wait_for_domains=False):
+def _session_manager(timeout, domains=None):
     """ Creates a session manager attached over a browser connection, which uses the patched websocket """
     connection = _BrowserConnection("ws://foo:8988/devtools/browser", timeout)
     return _SessionManager(
-        connection, _DummyBrowserWebsocket.TARGET_ID, _DummyBrowserWebsocket.SESSION_ID, timeout, domains,
-        wait_for_domains=wait_for_domains
+        connection, _DummyBrowserWebsocket.TARGET_ID, _DummyBrowserWebsocket.SESSION_ID, timeout, domains
     )
 
 
@@ -121,7 +120,7 @@ class Test_SessionManager_get_events(TestCase):
         with patch.object(
             _WSMessageProducer, "_get_websocket", new=MagicMock(return_value=self.ws)
         ):
-            self.session_manager = _session_manager(1, domains={"Network": {}}, wait_for_domains=True)
+            self.session_manager = _session_manager(1, domains={"Network": {}})
 
             events = list(reversed(self.session_manager.get_events("Network", clear=True)))
 

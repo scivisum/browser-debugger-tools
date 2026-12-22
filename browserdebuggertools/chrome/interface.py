@@ -40,8 +40,7 @@ class ChromeInterface:
             is a dictionary of the arguments passed with the domain upon enabling.
         :param attach: If set to true, the interface will attach to the first page target found.
             If there are no  page targets, a new tab will be created.
-        :param configure_new_target: Called with each new page target, e.g. a popup, before it sends any
-            requests. It must only send commands asynchronously, via target.wsm.execute_async().
+        :param configure_new_target: Called after attachment and, for navigating tabs, between placeholder and reload.
         """
         self._timeout = timeout
         self._targets_manager = TargetsManager(
@@ -134,21 +133,24 @@ class ChromeInterface:
     def execute_on_browser(self, domain, method, params=None):
         return self._targets_manager.execute_on_browser(domain, method, params=params)
 
-    def wait_for_new_target(self, previous_target_ids, timeout=5):
-        """ Waits for a new page target, e.g. a popup, to be attached.
-            New page targets are attached and configured as soon as they're created.
+    def wait_for_new_target(self, previous_target_ids, timeout=5, *, wait_for_document=True):
+        """ Attaches to a new page, loading its document while inside capture_new_pages() by default.
 
         :param previous_target_ids: The ids of the targets that existed before the new target was opened.
         :param timeout: Maximum time to wait for a new target, in seconds.
+        :param wait_for_document: Set False for intentionally blank tabs to attach without reloading.
         :return: The new target, it is not switched to.
         :raises TimeoutError: If no new target is attached in time.
         """
-        return self._targets_manager.wait_for_new_target(previous_target_ids, timeout=timeout)
+        return self._targets_manager.wait_for_new_target(
+            previous_target_ids, timeout=timeout, wait_for_document=wait_for_document
+        )
 
     def capture_new_pages(self):
-        """ A context manager that ensures new page targets opened within it are captured from their very first
-            request, including tabs the browser opens itself, e.g. a link opened with ctrl+click.
-            It delays every navigation while active, so only use it around actions that open new pages.
+        """ Pauses new tab document requests while an action opens a new page.
+
+            The new tab gets a local placeholder before configuration and reload. Document requests
+            from known frames in existing tabs continue immediately.
 
         Usage example:
 

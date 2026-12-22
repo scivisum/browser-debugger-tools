@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import json
 import logging
@@ -28,9 +29,7 @@ def _unwrap_json_response(request: Callable) -> Callable:
     def _make_request_and_check_response(*args, **kwargs) -> dict:
         response = request(*args, **kwargs)
         if not response.ok:
-            raise DevToolsException("{} {} for url: {}".format(
-                response.status_code, response.reason, response.url)
-            )
+            raise DevToolsException(f"{response.status_code} {response.reason} for url: {response.url}")
         return response.json()
 
     return _make_request_and_check_response
@@ -196,18 +195,12 @@ class _Target:
 
     :param info: <dict> The target info returned by the Chrome DevTools API
     :param connection: The browser connection to attach the target through.
-    :param session_id: The id of a session already attached to the target, e.g. by auto attach,
-        otherwise a new session is attached.
     """
 
-    def __init__(
-            self, info: dict, timeout, connection: Optional["_BrowserConnection"],
-            session_id: Optional[str] = None, domains=None
-    ):
+    def __init__(self, info: dict, timeout, connection: "_BrowserConnection", domains=None):
         self.info = info
         self._timeout = timeout
         self._connection = connection
-        self._session_id = session_id
         self._domains = domains or {}
         self.wsm: Optional[_SessionManager] = None
         self.dom_manager: Optional[_DOMManager] = None
@@ -230,13 +223,9 @@ class _Target:
         self.dom_manager.reset()
 
     def attach(self):
-        # A session supplied by auto attach may be paused, so it can't wait for its domains to be enabled.
-        may_be_paused = self._session_id is not None
-        if not may_be_paused:
-            self._session_id = self._connection.attach_to_target(self.id)
+        session_id = self._connection.attach_to_target(self.id)
         self.wsm = _SessionManager(
-            self._connection, self.id, self._session_id, self._timeout, domains=self._domains,
-            wait_for_domains=not may_be_paused
+            self._connection, self.id, session_id, self._timeout, domains=self._domains
         )
         self.dom_manager = _DOMManager(self.wsm)
 
@@ -258,21 +247,13 @@ class EventHandlers(NamedTuple):
 
 
 class _SessionManager:
-    """ Manages a target attached via a flat session on a _BrowserConnection.
+    """ Manages a target attached via a flat session on a _BrowserConnection. """
 
-        :param wait_for_domains: Whether to wait for the domains to be enabled. A target paused on start
-            won't respond to renderer commands until it is resumed, so then they're enabled without waiting.
-    """
-
-    def __init__(
-        self, connection: "_BrowserConnection", target_id, session_id, timeout, domains=None,
-        wait_for_domains=False
-    ):
+    def __init__(self, connection: "_BrowserConnection", target_id, session_id, timeout, domains=None):
         self._connection = connection
         self.target_id = target_id
         self.session_id = session_id
         self._closed = False
-        self._wait_for_domains = wait_for_domains
         self.timeout = timeout
         self._domains = domains or {}
         self._events = dict([(k, []) for k in self._domains])
@@ -314,10 +295,7 @@ class _SessionManager:
         self.execute_async("Inspector", "enable")
         for domain, params in self._domains.items():
             if domain != "Fetch":
-                if self._wait_for_domains:
-                    self.enable_domain(domain, params)
-                else:
-                    self.execute_async(domain, "enable", params)
+                self.enable_domain(domain, params)
 
     def _send(self, data):
         self._check_message_producer()
@@ -354,7 +332,7 @@ class _SessionManager:
                 with self._events_access_lock:
                     self._events[domain].append(message)
         else:
-            logging.warning("Unrecognised message: {}".format(message))
+            logging.warning(f"Unrecognised message: {message}")
 
     def _execute(self, domain_name, method_name, params=None):
 
@@ -365,7 +343,7 @@ class _SessionManager:
             self._next_result_id += 1
             result_id = self._next_result_id
 
-        method = "{}.{}".format(domain_name, method_name)
+        method = f"{domain_name}.{method_name}"
         self._send({
             "id": result_id, "method": method, "params": params
         })
@@ -410,7 +388,7 @@ class _SessionManager:
     def get_events(self, domain, clear=False):
         if not self.is_domain_enabled(domain):
             raise DomainNotEnabledError(
-                'The domain "%s" is not enabled, try enabling it via the interface.' % domain
+                f"The domain \"{domain}\" is not enabled, try enabling it via the interface."
             )
 
         self._check_message_producer()
@@ -450,7 +428,7 @@ class _SessionManager:
             self._connection.producer.poll_signal.set()
             time.sleep(0.01)
         raise DevToolsTimeoutException(
-            "Reached timeout limit of {}, waiting for a response message".format(self.timeout)
+            f"Reached timeout limit of {self.timeout}, waiting for a response message"
         )
 
     def _raise_if_unavailable(self, crash_count=None):
@@ -477,7 +455,7 @@ class _SessionManager:
         self.execute(domain_name, "enable", parameters)
         self._add_domain(domain_name, parameters)
 
-        logging.info("\"{}\" domain has been enabled".format(domain_name))
+        logging.info(f"\"{domain_name}\" domain has been enabled")
 
     def disable_domain(self, domain_name):
         """ Disables further notifications from the given domain.
@@ -485,9 +463,17 @@ class _SessionManager:
         self._remove_domain(domain_name)
         result = self.execute(domain_name, "disable", {})
         if "error" in result:
-            logging.warning("Domain \"{}\" doesn't exist".format(domain_name))
+            logging.warning(f"Domain \"{domain_name}\" doesn't exist")
         else:
-            logging.info("Domain {} has been disabled".format(domain_name))
+            logging.info(f"Domain {domain_name} has been disabled")
+
+    def stop_tracking_frames(self):
+        if self._closed or self._detached_reason:
+            return
+        try:
+            self.execute("Page", "disable")
+        except TargetNotAttachedError:
+            logging.debug(f"Target {self.target_id} detached while stopping frame tracking")
 
     def get_result(self, result_id):
         result = self._results.pop(result_id, None)
@@ -499,88 +485,96 @@ class _SessionManager:
 
 
 class _BrowserConnection:
-    """ A browser level websocket that multiplexes flat sessions for every attached target.
-
-        New page targets are auto attached and paused before they send any requests, so they can be
-        configured (e.g. blocked urls, auth, headers) and observed from their very first request.
-
-        Except tabs the browser opens itself, e.g. a link opened with ctrl+click, start loading their document
-        before they're paused. While capturing new pages, every document request is paused at the browser level
-        to catch these, and the first one from a new page that wasn't seen by its own Network domain is failed
-        and sent again by the configured page. This isn't done all the time, as it delays every navigation.
-
-        Auto attach itself stays enabled, as disabling it would detach every auto attached page.
-
-    :param on_new_page: Called on the messaging thread with the Target.attachedToTarget params of each new,
-        paused page target. The target is resumed once it returns, or detached if it raises. The target won't
-        respond to page level commands until it's resumed, so it must not wait for their results.
-        Without it, new page targets are resumed and detached straight away.
-    """
-
-    _AUTO_ATTACH_PARAMS = {
-        "autoAttach": True,
-        "waitForDebuggerOnStart": True,
-        "flatten": True,
-        "filter": [{"type": "page"}]
-    }
+    """ A browser websocket that multiplexes flat sessions and intercepts new tab documents on demand. """
 
     _DOCUMENT_FETCH_PARAMS = {
-        "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
+        "patterns": [
+            {
+                "urlPattern": "*",
+                "resourceType": "Document",
+                "requestStage": "Request"
+            }
+        ]
     }
 
-    # Seconds document requests are still intercepted after capturing stops, for new pages yet to send theirs
-    _DOCUMENT_INTERCEPTION_GRACE_PERIOD = 10
-
-    def __init__(self, ws_url, timeout, on_new_page: Optional[Callable[[dict], None]] = None):
+    def __init__(self, ws_url, timeout):
         self.ws_url = ws_url
         self.timeout = timeout
-        self._on_new_page = on_new_page
         self._send_queue = collections.deque()
         self._sessions: Dict[str, "_SessionManager"] = {}
         self._results = {}
         self._awaited_result_ids = set()
         self._command_ids = itertools.count(1)
         self._lock = RLock()
-        self._attaching_target_ids = set()
-        # New page targets, and their sessions, that haven't sent their first document request yet
-        self._new_page_sessions: Dict[str, "_SessionManager"] = {}
         self._intercepting_documents = False
-        # When document requests stop being intercepted, set once capturing new pages stops
-        self._document_interception_deadline: Optional[float] = None
+        self._existing_page_ids: set[str] = set()
+        self._existing_frame_ids: set[str] = set()
+        self._paused_documents = collections.deque()
         self.producer = _WSMessageProducer(
             self.ws_url, self._send_queue, self._process_message
         )
         self.producer.start()
-        self.send_async("Target", "setAutoAttach", self._AUTO_ATTACH_PARAMS)
 
-    def start_capturing_new_pages(self):
-        """ Intercepts document requests, so new pages that started loading before being configured are
-            navigated again. It waits until interception is enabled, so it applies to anything done afterwards.
+    @contextlib.contextmanager
+    def capture_new_pages(self, existing_sessions):
+        """ Intercept at browser level so the new tab's first request cannot escape before attachment.
+
+            Browser-level Fetch.requestPaused identifies the frame, not its owning page target.
+            Track all known frames in existing tabs so their document requests can continue
+            immediately, including iframe navigations whose frame IDs differ from the target ID.
         """
-        with self._lock:
-            self._intercepting_documents = True
-            self._document_interception_deadline = None
-        self.execute("Fetch", "enable", self._DOCUMENT_FETCH_PARAMS)
+        with contextlib.ExitStack() as stack:
+            try:
+                with self._lock:
+                    self._existing_page_ids.update(existing_sessions)
+                    self._existing_frame_ids.update(existing_sessions)
+                for session in existing_sessions.values():
+                    if not session.is_domain_enabled("Page"):
+                        session.execute("Page", "enable")
+                        stack.callback(session.stop_tracking_frames)
+                    tree = session.execute("Page", "getFrameTree")["frameTree"]
+                    with self._lock:
+                        self._add_frame_tree(tree)
+                with self._lock:
+                    self._intercepting_documents = True
+                self.execute("Fetch", "enable", self._DOCUMENT_FETCH_PARAMS)
+                yield
+            finally:
+                self.stop_capturing_new_pages()
+
+    def _add_frame_tree(self, tree):
+        self._existing_frame_ids.add(tree["frame"]["id"])
+        for child in tree.get("childFrames", []):
+            self._add_frame_tree(child)
 
     def stop_capturing_new_pages(self):
-        """ Stops intercepting document requests once every new page has sent its first one,
-            or the grace period has passed.
-        """
+        """ Stops intercepting documents and releases any remaining paused requests. """
         with self._lock:
-            if self._intercepting_documents:
-                self._document_interception_deadline = time.monotonic() + self._DOCUMENT_INTERCEPTION_GRACE_PERIOD
-        self._stop_intercepting_documents_if_done()
-
-    def _stop_intercepting_documents_if_done(self):
-        with self._lock:
-            if self._document_interception_deadline is None:
-                return
-            if self._new_page_sessions and time.monotonic() < self._document_interception_deadline:
-                return
+            was_intercepting = self._intercepting_documents
             self._intercepting_documents = False
-            self._document_interception_deadline = None
-            self._new_page_sessions.clear()
-        self.send_async("Fetch", "disable")
+            self._existing_page_ids.clear()
+            self._existing_frame_ids.clear()
+            self._paused_documents.clear()
+        if was_intercepting:
+            self.execute("Fetch", "disable")
+
+    def wait_for_paused_document(self, target_id, timer):
+        while not timer.timed_out:
+            request = None
+            with self._lock:
+                if self._paused_documents:
+                    request = self._paused_documents.popleft()
+            if request is not None:
+                if request["frameId"] == target_id:
+                    return request
+                self.send_async(
+                    "Fetch", "continueRequest",
+                    {"requestId": request["requestId"]}
+                )
+            else:
+                self.check()
+                time.sleep(0.01)
+        raise TimeoutError(f"Timed out waiting for the original document request for {target_id}")
 
     def __del__(self):
         self.close()
@@ -652,120 +646,59 @@ class _BrowserConnection:
             self._awaited_result_ids.discard(command_id)
 
     def attach_to_target(self, target_id) -> str:
-        with self._lock:
-            self._attaching_target_ids.add(target_id)
-        try:
-            return self.execute(
-                "Target", "attachToTarget",
-                {"targetId": target_id, "flatten": True}
-            )["sessionId"]
-        finally:
-            with self._lock:
-                self._attaching_target_ids.discard(target_id)
-
-    def _release(self, attached_params):
-        session_id = attached_params["sessionId"]
-        if attached_params["waitingForDebugger"]:
-            self.send_async(
-                "Runtime", "runIfWaitingForDebugger",
-                session_id=session_id
-            )
-        self.send_async(
-            "Target", "detachFromTarget",
-            {"sessionId": session_id}
-        )
+        return self.execute(
+            "Target", "attachToTarget",
+            {"targetId": target_id, "flatten": True}
+        )["sessionId"]
 
     def _process_message(self, message):
         session_id = message.get("sessionId")
         if session_id is not None:
             session = self._sessions.get(session_id)
             if session:
+                if self._existing_page_ids and message.get("method") == "Page.frameAttached":
+                    self._on_frame_attached(session.target_id, message["params"]["frameId"])
                 session._process_message(message)
         elif "id" in message:
             if message["id"] in self._awaited_result_ids:
                 self._results[message["id"]] = message
             elif "error" in message:
                 logging.debug(f"Browser command failed: {message}")
-        elif message.get("method") == "Target.attachedToTarget":
-            self._on_attached_to_target(message["params"])
         elif message.get("method") == "Target.detachedFromTarget":
             self._on_detached_from_target(message["params"])
         elif message.get("method") == "Fetch.requestPaused":
             self._on_document_request_paused(message["params"])
 
-    def _on_attached_to_target(self, params):
-        target_info = params["targetInfo"]
-        with self._lock:
-            if params["sessionId"] in self._sessions:
-                return
-            being_attached = target_info["targetId"] in self._attaching_target_ids
-        if not params["waitingForDebugger"]:
-            # Either our own attachToTarget, or auto attach reporting a target that already existed.
-            if not being_attached:
-                self._release(params)
-            return
-        if being_attached or target_info["type"] != "page" or not self._on_new_page:
-            self._release(params)
-            return
-        try:
-            self._on_new_page(params)
-        except Exception:
-            logging.exception(f"Failed to set up new target {target_info['targetId']}")
-            self._release(params)
-            return
-        with self._lock:
-            session = self._sessions.get(params["sessionId"])
-            if session and self._intercepting_documents and session.is_domain_enabled("Network"):
-                self._new_page_sessions[target_info["targetId"]] = session
-        if session:
-            # The session numbers its own commands, sending it with the connection's id could collide with them
-            session.execute_async("Runtime", "runIfWaitingForDebugger")
-        else:
-            self.send_async(
-                "Runtime", "runIfWaitingForDebugger",
-                session_id=params["sessionId"]
-            )
-
     def _on_document_request_paused(self, params):
-        """ Lets a document request continue, unless it's a new page's navigation that started before the page
-            was configured, which is failed and navigated to again by the page.
-
-            The page's Network domain didn't see the request if it doesn't have a networkId (frames of targets
-            without the Network domain enabled don't have one either, so only new pages with it are considered),
-            so it won't be in the HAR, and it bypassed the page's request blocking, auth, user agent and headers.
-            Only GET requests are sent again, as their body would be lost.
-        """
-        request = params["request"]
         with self._lock:
-            session = self._new_page_sessions.pop(params.get("frameId"), None)
-        if not session or params.get("networkId") or request["method"] != "GET":
-            self.send_async("Fetch", "continueRequest", {"requestId": params["requestId"]})
-            self._stop_intercepting_documents_if_done()
-            return
-        logging.info(f"Navigating target {session.target_id} again, it started loading before being configured")
+            if self._intercepting_documents and params.get("frameId") not in self._existing_frame_ids:
+                self._paused_documents.append(params)
+                return
         self.send_async(
-            "Fetch", "failRequest",
-            {"requestId": params["requestId"], "errorReason": "Aborted"}
+            "Fetch", "continueRequest",
+            {"requestId": params["requestId"]}
         )
-        navigate_params = {"url": request["url"], "transitionType": "link"}
-        referrer = next(
-            (value for name, value in request["headers"].items() if name.lower() == "referer"), None
-        )
-        if referrer:
-            # The browser already applied the referrer policy to the header, so it's sent as it is
-            navigate_params.update(referrer=referrer, referrerPolicy="unsafeUrl")
-        session.execute_async("Page", "navigate", navigate_params)
-        self._stop_intercepting_documents_if_done()
+
+    def _on_frame_attached(self, target_id, frame_id):
+        with self._lock:
+            if target_id not in self._existing_page_ids:
+                return
+            # Keep IDs for the whole capture, including frames that swap processes.
+            self._existing_frame_ids.add(frame_id)
+            for request in list(self._paused_documents):
+                if request["frameId"] == frame_id:
+                    self._paused_documents.remove(request)
+                    self.send_async(
+                        "Fetch", "continueRequest",
+                        {"requestId": request["requestId"]}
+                    )
 
     def _on_detached_from_target(self, params):
         session_id = params["sessionId"]
         with self._lock:
             session = self._sessions.pop(session_id, None)
-            if session:
-                self._new_page_sessions.pop(session.target_id, None)
         if session:
             session.on_detached(f"Target {session.target_id} was detached")
-        self._stop_intercepting_documents_if_done()
 
 
 class _DOMManager:
@@ -801,7 +734,7 @@ class _DOMManager:
 
             backend_node_id = node_info["node"]["contentDocument"]["backendNodeId"]
         except KeyError:
-            raise ResourceNotFoundError("The node found by xpath '%s' is not an iframe" % xpath)
+            raise ResourceNotFoundError(f"The node found by xpath '{xpath}' is not an iframe")
 
         self._node_map[xpath] = backend_node_id
         return backend_node_id
@@ -810,7 +743,7 @@ class _DOMManager:
         with self._get_node_ids(xpath) as node_ids:
             if node_ids:
                 return self._describe_node(node_ids[0])
-        raise ResourceNotFoundError("No matching nodes for xpath: %s" % xpath)
+        raise ResourceNotFoundError(f"No matching nodes for xpath: {xpath}")
 
     @contextlib.contextmanager
     def _get_node_ids(self, xpath: str, max_matches: int = 1) -> List:
@@ -869,10 +802,7 @@ class TargetsManager:
     ):
         """
         :param domains: The default domains to enable for any attached target
-        :param configure_new_target: Called with each new page target, e.g. a popup, while it's paused before
-            it sends any requests. It's called on the messaging thread, and the target won't respond to page
-            level commands until it's resumed, so it must not wait for their results,
-            use target.wsm.execute_async() instead.
+        :param configure_new_target: Called after attachment and, for navigating tabs, between placeholder and reload.
         """
         self._targets: dict[str, _Target] = {}
         self._targets_lock = RLock()
@@ -941,7 +871,7 @@ class TargetsManager:
         if self._browser_connection is None:
             version = self._get_browser_version()
             self._browser_connection = _BrowserConnection(
-                version["webSocketDebuggerUrl"], self._connection_timeout, on_new_page=self._on_new_page
+                version["webSocketDebuggerUrl"], self._connection_timeout
             )
         return self._browser_connection
 
@@ -950,69 +880,102 @@ class TargetsManager:
             self._browser_connection.close()
             self._browser_connection = None
 
-    def _on_new_page(self, attached_params: dict):
-        """ Adopts a new page target that was auto attached and paused, and configures it before it's resumed.
-        """
-        target_info = attached_params["targetInfo"]
-        target = _Target(
-            {
-                "id": target_info["targetId"],
-                "type": target_info["type"],
-                "url": target_info["url"],
-                "openerId": target_info.get("openerId"),
-            },
-            self._connection_timeout,
-            self._browser_connection,
-            attached_params["sessionId"],
-            domains=self._domains,
-        )
-        with self._targets_lock:
-            if target.id in self._targets:
-                raise DevToolsException(f"Target {target.id} is already attached")
-            try:
-                target.attach()
-                if self._configure_new_target:
-                    self._configure_new_target(target)
-            except BaseException:
-                if target.wsm:
-                    # The browser connection detaches the session.
-                    self._browser_connection.unregister(target.wsm.session_id)
-                raise
-            self._targets[target.id] = target
-
     @contextlib.contextmanager
     def capture_new_pages(self):
-        """ Ensures new page targets opened within the block are captured from their very first request,
-            including tabs the browser opens itself, e.g. a link opened with ctrl+click.
-        """
+        """ Pauses document requests except in frames belonging to existing tabs. """
         browser_connection = self.browser_connection
-        browser_connection.start_capturing_new_pages()
-        try:
+        with self._targets_lock:
+            existing_sessions = {
+                target_id: target.wsm
+                for target_id, target in self._targets.items()
+                if target.wsm is not None
+            }
+        with browser_connection.capture_new_pages(existing_sessions):
             yield
-        finally:
-            browser_connection.stop_capturing_new_pages()
 
-    def wait_for_new_target(self, previous_target_ids, timeout=5) -> _Target:
-        """ Waits for a page target that isn't one of the given targets to be attached.
-
-            New page targets are attached as soon as they're created, so take the previous target ids
-            before doing whatever opens the new target.
+    def wait_for_new_target(
+        self, previous_target_ids, timeout=5, *, wait_for_document=True
+    ) -> _Target:
+        """ Attaches and loads the newly opened page during document capture.
 
         :param previous_target_ids: The ids of the targets that existed before.
         :param timeout: Maximum time to wait for a new target, in seconds.
-        :raises TimeoutError: If no new target is attached in time.
+        :param wait_for_document: Set False for intentionally blank tabs to attach without reloading.
+        :raises TimeoutError: If the new target or its document request is not found in time.
         """
-        previous_target_ids = set(previous_target_ids)
-        timer = _Timer(timeout)
-        while True:
-            with self._targets_lock:
-                for target_id, target in self._targets.items():
-                    if target_id not in previous_target_ids and target.type == "page":
-                        return target
-            if timer.timed_out:
-                raise TimeoutError("Timed out waiting for a new target")
-            self.browser_connection.check()
+        return self._attach_new_target(
+            set(previous_target_ids),
+            _Timer(timeout),
+            wait_for_document
+        )
+
+    def _attach_new_target(
+        self, previous_target_ids, timer, wait_for_document
+    ):
+        """ Attaches to a new tab and, if it is navigating, loads it using a local placeholder.
+
+            Reloads after configuration so the real request uses the new tab's overrides. Only the
+            reload, not the placeholder, is included in the capture.
+        """
+        connection = self.browser_connection
+        while not timer.timed_out:
+            for info in self._get_targets():
+                # Identify the new tab target
+                target_id = info["id"]
+                if target_id in previous_target_ids or info["type"] != "page":
+                    continue
+                target = self.refresh_targets().get(target_id)
+                if target is None or target.wsm is None:
+                    raise TargetNotFoundError(
+                        f"Target {target_id} closed before it could be attached"
+                    )
+                if wait_for_document:
+                    # we expect a page to be loaded in the new tab.
+                    # it will be paused at the document request,
+                    # because we have not configured the new target to capture request etc yet
+                    request = connection.wait_for_paused_document(target_id, timer)
+                    # Responds to the initial capture request with a placeholder page
+                    self._commit_new_tab_placeholder(request, target.wsm, timer)
+                if self._configure_new_target is not None:
+                    # configure the tab context for network collection
+                    # and other customizations like basic auth interceptions
+                    self._configure_new_target(target)
+                if wait_for_document:
+                    target.reset()
+                    # Now that the tab is fully configured,
+                    # reload the page so that the real request is captured.
+                    target.wsm.execute("Page", "reload")
+                return target
             time.sleep(0.01)
+        raise TimeoutError("Timed out waiting for a new target")
+
+    def _commit_new_tab_placeholder(self, request, session, timer):
+        connection = self.browser_connection
+        connection.execute(
+            "Fetch", "fulfillRequest",
+            {
+                "requestId": request["requestId"],
+                "responseCode": 200,
+                "responseHeaders": [
+                    {"name": "Content-Type", "value": "text/html; charset=utf-8"},
+                    {"name": "Cache-Control", "value": "no-store"},
+                ],
+                "body": base64.b64encode(b"<!doctype html><title>New tab reload placeholder</title>").decode("ascii"),
+            }
+        )
+        connection.stop_capturing_new_pages()
+        while not timer.timed_out:
+            result = session.execute(
+                "Runtime", "evaluate",
+                {
+                    "expression": 'document.title === "New tab reload placeholder" && document.readyState === "complete"',
+                    "returnByValue": True,
+                }
+            )["result"]
+            if result.get("value") is True:
+                return
+            time.sleep(0.01)
+        raise DevToolsTimeoutException("Timed out waiting for the new tab placeholder to commit")
 
     @_unwrap_json_response
     def _get_browser_version(self):
@@ -1060,7 +1023,7 @@ class TargetsManager:
             target.reset()
 
     def refresh_targets(self):
-        # Targets auto attached after listing them aren't in the list, but they haven't gone.
+        # Only remove targets that were known before listing the browser's targets.
         with self._targets_lock:
             previous_ids = set(self._targets)
         expected = self._get_targets()
@@ -1088,7 +1051,7 @@ class TargetsManager:
                     with self._targets_lock:
                         adopted = self._targets.setdefault(targetInfo["id"], target)
                     if adopted is not target:
-                        # Auto attach adopted it in the meantime.
+                        # Another refresh attached it in the meantime.
                         target.detach()
                 else:
                     self._targets[targetInfo["id"]].info = targetInfo

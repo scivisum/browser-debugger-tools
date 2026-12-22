@@ -16,6 +16,9 @@ env = Environment(
 
 class TestSite(object):
 
+    def __init__(self):
+        self.echo_requests = []
+
     @cherrypy.expose
     def index(self, main_exchange_response_time=0, head_component_response_time=0):
 
@@ -88,12 +91,18 @@ class TestSite(object):
     @cherrypy.expose
     @cherrypy.tools.json_out()
     def echo_request(self, value=None):
+        self.echo_requests.append(cherrypy.request.method)
         return {
             "method": cherrypy.request.method,
             "value": value,
             "referer": cherrypy.request.headers.get("Referer"),
             "header": cherrypy.request.headers.get("X-Test"),
         }
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def echo_request_count(self):
+        return len(self.echo_requests)
 
     @cherrypy.expose
     def iframes(self):

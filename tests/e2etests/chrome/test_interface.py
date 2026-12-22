@@ -9,7 +9,7 @@ from abc import ABC
 from typing import Union
 from unittest import TestCase
 
-from requests import ConnectionError
+from requests import ConnectionError, get
 
 from browserdebuggertools.exceptions import (
     DevToolsException, DevToolsTimeoutException, JavascriptDialogNotFoundError,
@@ -547,15 +547,126 @@ class SwitchTabTest(ChromeInterfaceTest):
     def tearDown(self):
         self.devtools_client.disable_domain("Page")
 
-    def test_wait_for_new_target_preserves_popup_request(self: Union[TestCase, ChromeInterfaceTest]):
+    def test_existing_tab_can_navigate_before_waiting_for_new_tab(self: Union[TestCase, ChromeInterfaceTest]):
+        base_url = f"http://localhost:{self.testSite.port}"
+        self.devtools_client.navigate(f"{base_url}/simple_page")
+        previous_target_ids = set(self.devtools_client.targets)
+
+        with self.devtools_client.capture_new_pages():
+            self.devtools_client.execute(
+                "Runtime", "evaluate",
+                {"expression": 'void window.open("/simple_page", "_blank")', "userGesture": True},
+            )
+            with self.devtools_client.set_timeout(5):
+                result = self.devtools_client.execute("Page", "navigate", {"url": f"{base_url}/simple_page_2"})
+            self.assertNotIn("errorText", result)
+            self.assertEqual(f"{base_url}/simple_page_2", self.devtools_client.execute_javascript("location.href"))
+            target = self.devtools_client.wait_for_new_target(previous_target_ids)
+        self.addCleanup(self.devtools_client.execute_on_browser, "Target", "closeTarget", {"targetId": target.id})
+
+    def test_attaches_to_intentionally_blank_tab(self: Union[TestCase, ChromeInterfaceTest]):
+        previous_target_ids = set(self.devtools_client.targets)
+
+        with self.devtools_client.capture_new_pages():
+            self.devtools_client.execute(
+                "Runtime", "evaluate",
+                {"expression": 'void window.open("about:blank", "_blank")', "userGesture": True},
+            )
+            target = self.devtools_client.wait_for_new_target(previous_target_ids, wait_for_document=False)
+        self.addCleanup(self.devtools_client.execute_on_browser, "Target", "closeTarget", {"targetId": target.id})
+
+        location = target.wsm.execute("Runtime", "evaluate", {"expression": "location.href"})
+        self.assertEqual("about:blank", location["result"]["value"])
+
+    def test_existing_and_new_iframes_load_during_new_tab_capture(self: Union[TestCase, ChromeInterfaceTest]):
+        base_url = f"http://localhost:{self.testSite.port}"
+        self.devtools_client.navigate(f"{base_url}/simple_page")
+        self._assert_dom_complete()
+        self.devtools_client.execute_javascript('void document.body.append(document.createElement("iframe"))')
+        previous_target_ids = set(self.devtools_client.targets)
+
+        with self.devtools_client.capture_new_pages():
+            self.devtools_client.execute_javascript('void window.open("/simple_page", "_blank")', userGesture=True)
+            with self.devtools_client.set_timeout(5):
+                locations = self.devtools_client.execute_javascript("""
+                    Promise.all([document.querySelector("iframe"), document.createElement("iframe")].map(frame => {
+                        return new Promise(resolve => {
+                            frame.onload = () => resolve(frame.contentWindow.location.href);
+                            frame.src = "/simple_page_2";
+                            if (!frame.isConnected) document.body.append(frame);
+                        });
+                    }))
+                """, awaitPromise=True)
+            self.assertEqual([f"{base_url}/simple_page_2"] * 2, locations)
+            target = self.devtools_client.wait_for_new_target(previous_target_ids)
+        self.addCleanup(self.devtools_client.execute_on_browser, "Target", "closeTarget", {"targetId": target.id})
+
+    def test_placeholder_reload_respects_new_tab_blacklist(self: Union[TestCase, ChromeInterfaceTest]):
+        base_url = f"http://localhost:{self.testSite.port}"
+        blocked_url = f"{base_url}/echo_request"
+        count_url = f"{blocked_url}_count"
+        self.devtools_client.enable_domain("Network")
+        self.devtools_client.navigate(f"{base_url}/simple_page")
+        self._assert_dom_complete()
+        count_before = get(count_url, timeout=5)
+        count_before.raise_for_status()
+
+        def configure(target):
+            target.wsm.execute("Network", "setBlockedURLs", {"urls": [blocked_url]})
+            target.wsm.enable_domain("Fetch", {
+                "handleAuthRequests": True,
+                "patterns": [{"urlPattern": blocked_url}],
+            })
+
+        targets_manager = self.devtools_client._targets_manager
+        targets_manager._configure_new_target = configure
+        self.addCleanup(setattr, targets_manager, "_configure_new_target", None)
+        previous_target_ids = set(self.devtools_client.targets)
+
+        with self.devtools_client.capture_new_pages():
+            self.devtools_client.execute("Runtime", "evaluate", {
+                "expression": f'void window.open({json.dumps(blocked_url)}, "_blank")',
+                "userGesture": True,
+            })
+            target = self.devtools_client.wait_for_new_target(previous_target_ids)
+        self.addCleanup(self.devtools_client.execute_on_browser, "Target", "closeTarget", {"targetId": target.id})
+
+        deadline = time.monotonic() + 5
+        paused_requests = []
+        while time.monotonic() < deadline and not paused_requests:
+            paused_requests = [
+                event["params"] for event in target.wsm.get_events("Fetch", clear=True)
+                if event["method"] == "Fetch.requestPaused" and event["params"]["request"]["url"] == blocked_url
+            ]
+            for request in paused_requests:
+                target.wsm.execute("Fetch", "failRequest", {
+                    "requestId": request["requestId"],
+                    "errorReason": "BlockedByClient",
+                })
+            if not paused_requests:
+                time.sleep(0.01)
+
+        count_after = get(count_url, timeout=5)
+        count_after.raise_for_status()
+        self.assertEqual(count_before.json(), count_after.json())
+        self.assertEqual(1, len(paused_requests))
+
+    def test_wait_for_new_target_preserves_new_tab_request(self: Union[TestCase, ChromeInterfaceTest]):
         opener_url = f"http://localhost:{self.testSite.port}/simple_page"
         echo_url = f"http://localhost:{self.testSite.port}/echo_request"
+        count_url = f"{echo_url}_count"
         self.devtools_client.enable_domain("Network")
         self.devtools_client.navigate(opener_url)
         self._assert_dom_complete()
+        count_response = get(count_url, timeout=5)
+        count_response.raise_for_status()
+        count_before = count_response.json()
 
         def configure(target):
-            target.wsm.execute_async("Network", "setExtraHTTPHeaders", {"headers": {"X-Test": "configured"}})
+            count_response = get(count_url, timeout=5)
+            count_response.raise_for_status()
+            self.assertEqual(count_before, count_response.json())
+            target.wsm.execute("Network", "setExtraHTTPHeaders", {"headers": {"X-Test": "configured"}})
 
         targets_manager = self.devtools_client._targets_manager
         targets_manager._configure_new_target = configure
@@ -585,19 +696,29 @@ class SwitchTabTest(ChromeInterfaceTest):
         self.devtools_client.switch_target(new_target.id)
         self._assert_dom_complete()
         response = self.devtools_client.execute_javascript("document.body.innerText")
+        network_events = self.devtools_client.get_events("Network")
         echo_requests = [
-            event["params"]["request"]
-            for event in self.devtools_client.get_events("Network")
+            event["params"]
+            for event in network_events
             if event["method"] == "Network.requestWillBeSent" and event["params"]["request"]["url"] == echo_url
         ]
 
+        response_data = json.loads(response)
+        count_response = get(count_url, timeout=5)
+        count_response.raise_for_status()
+        self.assertEqual(count_before + 1, count_response.json())
         self.assertEqual(
             {"method": "POST", "value": "original body", "referer": opener_url, "header": "configured"},
-            json.loads(response),
+            response_data,
         )
         self.assertEqual(1, len(echo_requests))
-        self.assertEqual("value=original+body", echo_requests[0]["postData"])
-        self.assertEqual(opener_url, echo_requests[0]["headers"]["Referer"])
+        echo_request = echo_requests[0]
+        self.assertEqual("POST", echo_request["request"]["method"])
+        self.assertEqual(opener_url, echo_request["request"]["headers"]["Referer"])
+        self.assertIn("Network.loadingFinished", [
+            event["method"] for event in network_events
+            if event["params"].get("requestId") == echo_request["requestId"]
+        ])
 
 
 class TestSwitchTabHeaded(SwitchTabTest, TestCase):
